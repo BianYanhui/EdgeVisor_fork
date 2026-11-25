@@ -4,6 +4,7 @@
 #include "plan-command.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2125,6 +2126,601 @@ static void runPr12CudaKvTransferTest(NnUint gpuIndex) {
     std::printf("CUDA PR12 KV export/apply tests: ok\n");
 }
 
+// ======================================================================================
+// PR13/PR14: mixed-precision (F_Q4_KV / F_Q2_KV) KV quantization on CUDA
+// ======================================================================================
+
+static float kvqValue(NnUint pos, NnUint c, NnUint salt) {
+    std::uint32_t x = 2166136261u ^ salt ^ (pos * 2654435761u) ^ (c * 40503u);
+    x ^= x >> 13;
+    x *= 1274126177u;
+    x ^= x >> 16;
+    return ((float)(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+}
+
+// Analytic attention reference over full-precision token rows with per-slot
+// caches and head slicing (GQA mapping mirrors the device kernels).
+static void applyMultiheadAttKvExpected(
+    std::vector<float> &output,
+    const NnSize3D &outputSize,
+    const std::vector<float> &query,
+    const std::vector<std::vector<float>> &kRows,
+    const std::vector<std::vector<float>> &vRows,
+    const std::vector<float> &positions,
+    const std::vector<float> &slots,
+    const NnMultiHeadAttOpConfig &config,
+    NnUint kvSlotStrideV,
+    NnUint batchSize) {
+    NnMultiHeadAttOpConfig cfg = config;
+    cfg.qStride = cfg.qStride == 0u ? cfg.qSliceD0 : cfg.qStride;
+    cfg.kvStride = cfg.kvStride == 0u ? cfg.kvDim0 : cfg.kvStride;
+    const NnUint kvMul = cfg.nHeads / cfg.nKvHeads;
+    const NnUint qHeadStart = cfg.qStart / cfg.headDim;
+    const NnUint kvHeadStart = cfg.kvStart / cfg.headDim;
+    const float invHeadDimRoot = 1.0f / std::sqrt((float)cfg.headDim);
+    const NnUint kvWidth = cfg.kvStride;
+    std::vector<float> scores(cfg.seqLen, 0.0f);
+    for (NnUint y = 0u; y < batchSize; ++y) {
+        const NnUint pos = (NnUint)positions[y];
+        const NnUint slotId = (kvSlotStrideV != 0u) ? (NnUint)slots[y] : 0u;
+        for (NnUint h = 0u; h < cfg.nHeads0; ++h) {
+            const NnUint globalQHead = qHeadStart + h;
+            const NnUint globalKvHead = globalQHead / kvMul;
+            const NnUint localKvHead = globalKvHead - kvHeadStart;
+            const NnUint qOffset = y * cfg.qStride + cfg.qStart + h * cfg.headDim;
+            const NnUint kvOffset = cfg.kvStart + localKvHead * cfg.headDim;
+            float maxScore = -std::numeric_limits<float>::infinity();
+            for (NnUint p = 0u; p <= pos; ++p) {
+                float score = 0.0f;
+                const std::vector<float> &row = kRows[slotId * cfg.seqLen + p];
+                for (NnUint i = 0u; i < cfg.headDim; ++i) {
+                    score += query[qOffset + i] * row[kvOffset + i];
+                }
+                score *= invHeadDimRoot;
+                scores[p] = score;
+                maxScore = std::max(maxScore, score);
+            }
+            float sum = 0.0f;
+            for (NnUint p = 0u; p <= pos; ++p) {
+                scores[p] = std::exp(scores[p] - maxScore);
+                sum += scores[p];
+            }
+            for (NnUint i = 0u; i < cfg.headDim; ++i) {
+                float acc = 0.0f;
+                for (NnUint p = 0u; p <= pos; ++p) {
+                    acc += (scores[p] / sum) * vRows[slotId * cfg.seqLen + p][kvOffset + i];
+                }
+                output[f32Index(outputSize, 0u, y, h * cfg.headDim + i)] = acc;
+            }
+        }
+    }
+}
+
+// One-node CUDA graph: shift_k -> shift_v -> multihead_att over a quantized KV
+// cache pair, driven directly through NnCudaDeviceSegment::forward.
+struct CudaKvQuantNet {
+    NnFloatType kvType = F_Q4_KV;
+    bool headSliced = false;
+    static const NnUint SeqLen = 80u;
+    NnUint headDim = 32u;
+    NnUint nHeads = 4u;
+    NnUint nKvHeads = 2u;
+    NnUint nHeads0 = 0u, qSliceD0 = 0u, qStart = 0u, qStride = 0u, kvDim0 = 0u, kvStart = 0u, kvStride = 0u;
+    NnUint nSlots = 2u;
+    NnUint maxBatch = 8u;
+    NnUint posPipe = 0u, slotPipe = 0u, xkPipe = 0u, xvPipe = 0u, outPipe = 0u;
+    NnUint qBuf = 0u, attBuf = 0u, kBuf = 0u, vBuf = 0u;
+    // Config storage must outlive build(): the device/execution objects keep
+    // pointers into these arrays.
+    NnPipeConfig pipesMem[5];
+    NnBufferConfig buffersMem[4];
+    NnOpConfig opsMem[3];
+    NnSegmentConfig segmentsMem[1];
+    NnShiftOpCodeConfig shiftKCfg{};
+    NnShiftOpCodeConfig shiftVCfg{};
+    NnMultiHeadAttOpConfig mhaCfg{};
+    NnNetConfig net{};
+    NnNodeConfig node{};
+    NnNetExecution *execution = nullptr;
+    NnCudaDevice *device = nullptr;
+    std::unique_ptr<NnCudaDeviceSegment> segment;
+    std::vector<float> lastPositions;
+    std::vector<float> lastSlots;
+    bool built = false;
+
+    NnUint kvWidth() const { return nKvHeads * headDim; }
+
+    void build(NnFloatType kvType_, bool headSliced_) {
+        kvType = kvType_;
+        headSliced = headSliced_;
+        const NnUint width = kvWidth();
+        if (headSliced) {
+            nHeads0 = 2u;
+            qSliceD0 = nHeads0 * headDim;
+            qStart = (nHeads - nHeads0) * headDim;
+            qStride = nHeads * headDim;
+            kvDim0 = 1u * headDim;
+            kvStart = (nKvHeads - 1u) * headDim;
+            kvStride = width;
+        } else {
+            nHeads0 = nHeads;
+            qSliceD0 = nHeads0 * headDim;
+            qStart = 0u;
+            qStride = nHeads * headDim;
+            kvDim0 = width;
+            kvStart = 0u;
+            kvStride = width;
+        }
+
+        NnPipeConfig pipes[5];
+        pipes[0] = {(char *)"kvq_out", size2D(F_32, maxBatch, qSliceD0)};
+        pipes[1] = {(char *)"kvq_pos", size2D(F_32, maxBatch, 1u)};
+        pipes[2] = {(char *)"kvq_slot", size2D(F_32, maxBatch, 1u)};
+        pipes[3] = {(char *)"kvq_xk", size2D(F_32, maxBatch, kvDim0)};
+        pipes[4] = {(char *)"kvq_xv", size2D(F_32, maxBatch, kvDim0)};
+        posPipe = 1u; slotPipe = 2u; xkPipe = 3u; xvPipe = 4u; outPipe = 0u;
+        std::memcpy(pipesMem, pipes, sizeof(pipesMem));
+
+        NnBufferConfig buffers[4];
+        buffers[0] = {(char *)"kvq_query", size2D(F_32, maxBatch, qStride)};
+        buffers[1] = {(char *)"kvq_k_cache", sizeKvCacheK(kvType, nSlots, SeqLen, width)};
+        buffers[2] = {(char *)"kvq_v_cache", sizeKvCacheV(kvType, nSlots, SeqLen, width)};
+        buffers[3] = {(char *)"kvq_att", size2D(F_32, maxBatch, nHeads0 * SeqLen)};
+        qBuf = 0u; kBuf = 1u; vBuf = 2u; attBuf = 3u;
+        std::memcpy(buffersMem, buffers, sizeof(buffersMem));
+
+        const NnUint kSlotStride = (NnUint)sizeKvCacheK(kvType, nSlots, SeqLen, width).nBytesXY;
+        const NnUint vSlotStride = SeqLen; // quantized V: rows per slot
+        const NnUint dstRowStride = headSliced ? kvStride : 0u;
+        const NnUint dstColStart = headSliced ? kvStart : 0u;
+
+        NnShiftOpCodeConfig shiftKCfg{posPipe, dstColStart, dstRowStride, headDim, slotPipe, kSlotStride, (NnUint)KV_ROLE_K};
+        NnShiftOpCodeConfig shiftVCfg{posPipe, dstColStart, dstRowStride, headDim, slotPipe, vSlotStride, (NnUint)KV_ROLE_V};
+        NnMultiHeadAttOpConfig mhaCfg{
+            nHeads, nHeads0, nKvHeads, headDim, SeqLen,
+            qSliceD0, kvDim0,
+            qStart, qStride,
+            kvStart, kvStride,
+            posPipe, qBuf, kBuf, vBuf, attBuf, slotPipe, vSlotStride};
+        this->shiftKCfg = shiftKCfg;
+        this->shiftVCfg = shiftVCfg;
+        this->mhaCfg = mhaCfg;
+
+        NnOpConfig ops[3];
+        std::memset(ops, 0, sizeof(ops));
+        ops[0].code = OP_SHIFT; ops[0].name = (char *)"kvq_shift_k"; ops[0].index = 0u;
+        ops[0].input = pointerBatchConfig(SRC_PIPE, xkPipe);
+        ops[0].output = pointerRawConfig(SRC_BUFFER, kBuf);
+        ops[0].weightSize = size0(); ops[0].config = (NnByte *)&this->shiftKCfg; ops[0].configSize = sizeof(NnShiftOpCodeConfig);
+        ops[1].code = OP_SHIFT; ops[1].name = (char *)"kvq_shift_v"; ops[1].index = 1u;
+        ops[1].input = pointerBatchConfig(SRC_PIPE, xvPipe);
+        ops[1].output = pointerRawConfig(SRC_BUFFER, vBuf);
+        ops[1].weightSize = size0(); ops[1].config = (NnByte *)&this->shiftVCfg; ops[1].configSize = sizeof(NnShiftOpCodeConfig);
+        ops[2].code = OP_MULTIHEAD_ATT; ops[2].name = (char *)"kvq_att"; ops[2].index = 2u;
+        ops[2].input = pointerBatchConfig(SRC_PIPE, outPipe);
+        ops[2].output = pointerBatchConfig(SRC_PIPE, outPipe);
+        ops[2].weightSize = size0(); ops[2].config = (NnByte *)&this->mhaCfg; ops[2].configSize = sizeof(NnMultiHeadAttOpConfig);
+        std::memcpy(opsMem, ops, sizeof(opsMem));
+
+        NnSegmentConfig segments[1];
+        segments[0].nOps = 3u;
+        segments[0].ops = opsMem;
+        segments[0].nSyncs = 0u;
+        segments[0].syncs = nullptr;
+        std::memcpy(segmentsMem, segments, sizeof(segmentsMem));
+
+        net.nBatches = maxBatch;
+        net.nNodes = 1u;
+        net.nPipes = 5u;
+        net.pipes = pipesMem;
+        net.nPreSyncs = 0u;
+        net.preSyncs = nullptr;
+
+        node.nodeIndex = 0u;
+        node.nBuffers = 4u;
+        node.buffers = buffersMem;
+        node.nSegments = 1u;
+        node.segments = segmentsMem;
+        built = true;
+    }
+
+    void start(NnUint gpuIndex) {
+        assert(built);
+        execution = new NnNetExecution(1u, &net);
+        execution->setBatchSize(maxBatch);
+        device = new NnCudaDevice(gpuIndex, &net, &node, execution, nullptr);
+        segment.reset((NnCudaDeviceSegment *)device->createSegment(0u));
+    }
+
+    void release() {
+        segment.reset();
+        if (device != nullptr) {
+            delete device;
+            device = nullptr;
+        }
+        if (execution != nullptr) {
+            delete execution;
+            execution = nullptr;
+        }
+        built = false;
+    }
+
+    // Runs one forward step over `batch` rows. kRows/vRows are the full
+    // precision references kept in sync with the cache contents.
+    void runStep(
+        const std::vector<float> &positions,
+        const std::vector<float> &slots,
+        NnUint batch,
+        std::vector<std::vector<float>> &kRows,
+        std::vector<std::vector<float>> &vRows) {
+        std::vector<float> posPipeData(maxBatch, 0.0f);
+        std::vector<float> slotPipeData(maxBatch, 0.0f);
+        std::vector<float> xk(maxBatch * kvDim0, 0.0f);
+        std::vector<float> xv(maxBatch * kvDim0, 0.0f);
+        for (NnUint y = 0u; y < batch; ++y) {
+            const NnUint pos = (NnUint)positions[y];
+            const NnUint slotId = (NnUint)slots[y];
+            posPipeData[y] = (float)pos;
+            slotPipeData[y] = (float)slotId;
+            for (NnUint c = 0u; c < kvDim0; ++c) {
+                xk[y * kvDim0 + c] = kvqValue(pos, c, 1u);
+                xv[y * kvDim0 + c] = kvqValue(pos, c, 2u);
+                kRows[slotId * SeqLen + pos][kvStart + c] = xk[y * kvDim0 + c];
+                vRows[slotId * SeqLen + pos][kvStart + c] = xv[y * kvDim0 + c];
+            }
+        }
+        std::memcpy(execution->pipes[posPipe], posPipeData.data(), maxBatch * sizeof(float));
+        std::memcpy(execution->pipes[slotPipe], slotPipeData.data(), maxBatch * sizeof(float));
+        std::memcpy(execution->pipes[xkPipe], xk.data(), xk.size() * sizeof(float));
+        std::memcpy(execution->pipes[xvPipe], xv.data(), xv.size() * sizeof(float));
+        segment->forward(0u, 1u, 0u, batch);
+    }
+
+    void readOutput(std::vector<float> &out) {
+        out.assign(maxBatch * qSliceD0, 0.0f);
+        std::memcpy(out.data(), execution->pipes[outPipe], maxBatch * qSliceD0 * sizeof(float));
+    }
+
+    void fillQuery(const std::vector<float> &q) {
+        device->writeBuffer(qBuf, (const NnByte *)q.data(), 0u, node.buffers[qBuf].size.nBytes);
+    }
+};
+
+// Runs the token sequence across seal boundaries plus rollback replays and
+// compares every checkpoint against the FP32 analytic reference.
+static void runKvQuantAttentionScenario(NnUint gpuIndex, NnFloatType kvType, bool headSliced, float maxAbsError) {
+    const NnUint seqLen = CudaKvQuantNet::SeqLen;
+    const NnUint kvWidth = 2u * 32u;
+    std::vector<std::vector<float>> kRows(2u * seqLen), vRows(2u * seqLen);
+    for (NnUint i = 0u; i < kRows.size(); ++i) {
+        kRows[i].assign(kvWidth, 0.0f);
+        vRows[i].assign(kvWidth, 0.0f);
+    }
+
+    CudaKvQuantNet g;
+    g.build(kvType, headSliced);
+    g.start(gpuIndex);
+
+    // Query buffer: deterministic values over the full qStride.
+    std::vector<float> query(g.maxBatch * g.qStride, 0.0f);
+    for (NnUint y = 0u; y < g.maxBatch; ++y) {
+        for (NnUint i = 0u; i < g.qStride; ++i) {
+            query[y * g.qStride + i] = kvqValue(y, i, 3u);
+        }
+    }
+    g.fillQuery(query);
+
+    const NnMultiHeadAttOpConfig cfg{
+        g.nHeads, g.nHeads0, g.nKvHeads, g.headDim, g.SeqLen,
+        g.qSliceD0, g.kvDim0, g.qStart, g.qStride, g.kvStart, g.kvStride,
+        g.posPipe, g.qBuf, g.kBuf, g.vBuf, g.attBuf, g.slotPipe, g.SeqLen};
+
+    auto check = [&](NnUint batch, const std::vector<float> &positions, const std::vector<float> &slots, const char *name) {
+        std::vector<float> got;
+        g.readOutput(got);
+        std::vector<float> expected(g.maxBatch * g.qSliceD0, 0.0f);
+        applyMultiheadAttKvExpected(expected, size2D(F_32, g.maxBatch, g.qSliceD0),
+            query, kRows, vRows, positions, slots, cfg, g.SeqLen, batch);
+        std::vector<float> gotRows(batch * g.qSliceD0), expectedRows(batch * g.qSliceD0);
+        for (NnUint y = 0u; y < batch; ++y) {
+            std::memcpy(&gotRows[y * g.qSliceD0], &got[y * g.qSliceD0], g.qSliceD0 * sizeof(float));
+            std::memcpy(&expectedRows[y * g.qSliceD0], &expected[y * g.qSliceD0], g.qSliceD0 * sizeof(float));
+        }
+        expectF32Near(name, gotRows, expectedRows, maxAbsError);
+        expectAllFinite(name, gotRows);
+    };
+
+    auto step = [&](NnUint pos, NnUint slot, const char *name) {
+        std::vector<float> positions(1u, (float)pos);
+        std::vector<float> slots1(1u, (float)slot);
+        g.runStep(positions, slots1, 1u, kRows, vRows);
+        if (name != nullptr) check(1u, positions, slots1, name);
+    };
+
+    // Prefill chunk: positions 0..7 in one multi-batch forward, then the rest
+    // token by token.
+    {
+        std::vector<float> positions(8u), slots(8u, 0.0f);
+        for (NnUint y = 0u; y < 8u; ++y) positions[y] = (float)y;
+        g.runStep(positions, slots, 8u, kRows, vRows);
+        check(8u, positions, slots, "CUDA PR13 KV prefill chunk oracle");
+    }
+    for (NnUint pos = 8u; pos <= 69u; ++pos) {
+        if (pos == 31u || pos == 40u || pos == 63u || pos == 69u) {
+            char name[96];
+            std::snprintf(name, sizeof(name), "CUDA PR13 KV decode pos=%u oracle", (unsigned)pos);
+            step(pos, 0u, name);
+        } else {
+            step(pos, 0u, nullptr);
+        }
+    }
+
+    // Rollback replay across the first seal boundary (30/31), then re-run the
+    // rewritten window.
+    step(30u, 0u, nullptr);
+    step(31u, 0u, nullptr);
+    for (NnUint pos = 32u; pos <= 46u; ++pos) {
+        step(pos, 0u, nullptr);
+    }
+    check(1u, std::vector<float>(1u, 46.0f), std::vector<float>(1u, 0.0f),
+        "CUDA PR13 KV replay oracle pos=46");
+
+    // Rollback replay across the second seal boundary (62/63).
+    step(62u, 0u, nullptr);
+    step(63u, 0u, nullptr);
+    for (NnUint pos = 64u; pos <= 70u; ++pos) {
+        step(pos, 0u, nullptr);
+    }
+    check(1u, std::vector<float>(1u, 70.0f), std::vector<float>(1u, 0.0f),
+        "CUDA PR13 KV replay oracle pos=70");
+
+    // Multi-slot batch step: slot 0 continues at 71, slot 1 starts at 0.
+    {
+        std::vector<float> positions(2u), slots(2u);
+        positions[0] = 71.0f; slots[0] = 0.0f;
+        positions[1] = 0.0f; slots[1] = 1.0f;
+        g.runStep(positions, slots, 2u, kRows, vRows);
+        check(2u, positions, slots, "CUDA PR13 KV multi-slot oracle");
+    }
+
+    g.release();
+    std::printf("CUDA PR13 %s KV attention tests (%s): ok\n",
+        kvType == F_Q4_KV ? "Q4" : "Q2", headSliced ? "head-sliced" : "full");
+}
+
+static void runPr13CudaMixedKvTest(NnUint gpuIndex) {
+    runKvQuantAttentionScenario(gpuIndex, F_Q4_KV, false, 0.06f);
+    runKvQuantAttentionScenario(gpuIndex, F_Q2_KV, false, 0.45f);
+    runKvQuantAttentionScenario(gpuIndex, F_Q4_KV, true, 0.06f);
+    runKvQuantAttentionScenario(gpuIndex, F_Q2_KV, true, 0.45f);
+}
+
+static void runPr14CudaKvConvertRowTransferTest(NnUint gpuIndex) {
+    const NnUint seqLen = CudaKvQuantNet::SeqLen;
+    const NnUint kvWidth = 2u * 32u;
+
+    // ---- Part 1: single-row export / import across precisions (Q2 -> Q4) --
+    std::vector<std::vector<float>> kRows(2u * seqLen), vRows(2u * seqLen);
+    for (NnUint i = 0u; i < kRows.size(); ++i) {
+        kRows[i].assign(kvWidth, 0.0f);
+        vRows[i].assign(kvWidth, 0.0f);
+    }
+
+    CudaKvQuantNet src;
+    src.build(F_Q2_KV, false);
+    src.start(gpuIndex);
+    std::vector<float> query(src.maxBatch * src.qStride, 0.0f);
+    for (NnUint y = 0u; y < src.maxBatch; ++y)
+        for (NnUint i = 0u; i < src.qStride; ++i)
+            query[y * src.qStride + i] = kvqValue(y, i, 3u);
+    src.fillQuery(query);
+    {
+        std::vector<float> positions(8u), slots(8u, 0.0f);
+        for (NnUint y = 0u; y < 8u; ++y) positions[y] = (float)y;
+        src.runStep(positions, slots, 8u, kRows, vRows);
+    }
+    for (NnUint pos = 8u; pos <= 40u; ++pos) {
+        std::vector<float> positions(1u, (float)pos);
+        std::vector<float> slots(1u, 0.0f);
+        src.runStep(positions, slots, 1u, kRows, vRows);
+    }
+
+    // Export every row of the Q2 cache and compare with the FP32 originals.
+    for (NnUint p = 0u; p <= 40u; ++p) {
+        std::vector<float> kRow, vRow;
+        if (!src.segment->exportLayerKvRow(2u, p, kvWidth, kRow, vRow)) {
+            throw std::runtime_error("CUDA PR14 Q2 KV export returned false");
+        }
+        std::vector<float> expK(kvWidth), expV(kvWidth);
+        for (NnUint c = 0u; c < kvWidth; ++c) {
+            expK[c] = kRows[p][c];
+            expV[c] = vRows[p][c];
+        }
+        expectF32Near("CUDA PR14 Q2 KV export key", kRow, expK, 0.30f);
+        expectF32Near("CUDA PR14 Q2 KV export value", vRow, expV, 0.30f);
+    }
+
+    // Apply the exported rows into a fresh Q4 cache, then keep running.
+    CudaKvQuantNet dst;
+    dst.build(F_Q4_KV, false);
+    dst.start(gpuIndex);
+    dst.fillQuery(query);
+    for (NnUint p = 0u; p <= 40u; ++p) {
+        std::vector<float> kRow, vRow;
+        if (!src.segment->exportLayerKvRow(2u, p, kvWidth, kRow, vRow)) {
+            throw std::runtime_error("CUDA PR14 Q2 KV export (2nd pass) returned false");
+        }
+        if (!dst.segment->applyTransferredKvRow(2u, p, kRow, vRow)) {
+            throw std::runtime_error("CUDA PR14 Q4 KV apply returned false");
+        }
+    }
+    {
+        std::vector<float> positions(8u), slots(8u, 0.0f);
+        for (NnUint y = 0u; y < 8u; ++y) positions[y] = (float)(41u + y);
+        dst.runStep(positions, slots, 8u, kRows, vRows);
+        std::vector<float> expected(dst.maxBatch * dst.qSliceD0, 0.0f);
+        NnMultiHeadAttOpConfig cfg{
+            dst.nHeads, dst.nHeads0, dst.nKvHeads, dst.headDim, dst.SeqLen,
+            dst.qSliceD0, dst.kvDim0, dst.qStart, dst.qStride, dst.kvStart, dst.kvStride,
+            dst.posPipe, dst.qBuf, dst.kBuf, dst.vBuf, dst.attBuf, dst.slotPipe, dst.SeqLen};
+        std::vector<float> posV(positions.begin(), positions.begin() + 8u);
+        std::vector<float> slotV(8u, 0.0f);
+        applyMultiheadAttKvExpected(expected, size2D(F_32, dst.maxBatch, dst.qSliceD0),
+            query, kRows, vRows, posV, slotV, cfg, dst.SeqLen, 8u);
+        std::vector<float> got;
+        dst.readOutput(got);
+        std::vector<float> gotRows(8u * dst.qSliceD0), expectedRows(8u * dst.qSliceD0);
+        for (NnUint y = 0u; y < 8u; ++y) {
+            std::memcpy(&gotRows[y * dst.qSliceD0], &got[y * dst.qSliceD0], dst.qSliceD0 * sizeof(float));
+            std::memcpy(&expectedRows[y * dst.qSliceD0], &expected[y * dst.qSliceD0], dst.qSliceD0 * sizeof(float));
+        }
+        expectF32Near("CUDA PR14 Q4-from-Q2 attention", gotRows, expectedRows, 0.05f);
+    }
+
+    // ---- Part 2: GPU in-place conversion (Q2 -> Q4 -> F32) ----------------
+    {
+        NnUint filled = 41u;
+        const NnUint kSlotBytes = (NnUint)sizeKvCacheK(F_Q2_KV, src.nSlots, seqLen, kvWidth).nBytesXY;
+        (void)kSlotBytes;
+        const bool okQ4 = src.device->convertKvBufferPair(
+            src.kBuf, src.vBuf,
+            sizeKvCacheK(F_Q4_KV, src.nSlots, seqLen, kvWidth),
+            sizeKvCacheV(F_Q4_KV, src.nSlots, seqLen, kvWidth),
+            kvWidth, src.nSlots, filled);
+        if (!okQ4) throw std::runtime_error("CUDA PR14 Q2->Q4 convertKvBufferPair returned false");
+        if (src.node.buffers[src.kBuf].size.floatType != F_Q4_KV ||
+            src.node.buffers[src.vBuf].size.floatType != F_Q4_KV) {
+            throw std::runtime_error("CUDA PR14 Q2->Q4 conversion did not update buffer types");
+        }
+        src.segment->refreshPointers();
+        std::printf("CUDA PR14 convert Q2->Q4: ok\n");
+        for (NnUint pos = 41u; pos <= 50u; ++pos) {
+            std::vector<float> positions(1u, (float)pos);
+            std::vector<float> slots(1u, 0.0f);
+            src.lastPositions = positions;
+            src.lastSlots = slots;
+            src.runStep(positions, slots, 1u, kRows, vRows);
+        }
+        {
+            std::vector<float> positions(1u, 50.0f);
+            std::vector<float> slots(1u, 0.0f);
+            std::vector<float> expected(src.maxBatch * src.qSliceD0, 0.0f);
+            NnMultiHeadAttOpConfig cfg{
+                src.nHeads, src.nHeads0, src.nKvHeads, src.headDim, src.SeqLen,
+                src.qSliceD0, src.kvDim0, src.qStart, src.qStride, src.kvStart, src.kvStride,
+                src.posPipe, src.qBuf, src.kBuf, src.vBuf, src.attBuf, src.slotPipe, src.SeqLen};
+            applyMultiheadAttKvExpected(expected, size2D(F_32, src.maxBatch, src.qSliceD0),
+                query, kRows, vRows, positions, slots, cfg, src.SeqLen, 1u);
+            std::vector<float> got;
+            src.readOutput(got);
+            std::vector<float> gotRow(got.begin(), got.begin() + src.qSliceD0);
+            std::vector<float> expectedRow(expected.begin(), expected.begin() + src.qSliceD0);
+            expectF32Near("CUDA PR14 Q4-converted attention pos=50", gotRow, expectedRow, 0.05f);
+        }
+        filled = 51u;
+        const bool okF32 = src.device->convertKvBufferPair(
+            src.kBuf, src.vBuf,
+            size2D(F_32, seqLen * src.nSlots, kvWidth),
+            size2D(F_32, seqLen * src.nSlots, kvWidth),
+            kvWidth, src.nSlots, filled);
+        if (!okF32) throw std::runtime_error("CUDA PR14 Q4->F32 convertKvBufferPair returned false");
+        if (src.node.buffers[src.kBuf].size.floatType != F_32) {
+            throw std::runtime_error("CUDA PR14 Q4->F32 conversion did not update buffer types");
+        }
+        src.segment->refreshPointers();
+        std::printf("CUDA PR14 convert Q4->F32: ok\n");
+        for (NnUint pos = 51u; pos <= 54u; ++pos) {
+            std::vector<float> positions(1u, (float)pos);
+            std::vector<float> slots(1u, 0.0f);
+            src.lastPositions = positions;
+            src.lastSlots = slots;
+            src.runStep(positions, slots, 1u, kRows, vRows);
+        }
+        {
+            std::vector<float> positions(1u, 54.0f);
+            std::vector<float> slots(1u, 0.0f);
+            std::vector<float> expected(src.maxBatch * src.qSliceD0, 0.0f);
+            NnMultiHeadAttOpConfig cfg{
+                src.nHeads, src.nHeads0, src.nKvHeads, src.headDim, src.SeqLen,
+                src.qSliceD0, src.kvDim0, src.qStart, src.qStride, src.kvStart, src.kvStride,
+                src.posPipe, src.qBuf, src.kBuf, src.vBuf, src.attBuf, src.slotPipe, src.SeqLen};
+            applyMultiheadAttKvExpected(expected, size2D(F_32, src.maxBatch, src.qSliceD0),
+                query, kRows, vRows, positions, slots, cfg, src.SeqLen, 1u);
+            std::vector<float> got;
+            src.readOutput(got);
+            std::vector<float> gotRow(got.begin(), got.begin() + src.qSliceD0);
+            std::vector<float> expectedRow(expected.begin(), expected.begin() + src.qSliceD0);
+            expectF32Near("CUDA PR14 F32-promoted attention pos=54", gotRow, expectedRow, 0.05f);
+        }
+    }
+    src.release();
+    dst.release();
+
+    // ---- Part 3: F32 -> Q2 demotion + rollback replay ---------------------
+    {
+        CudaKvQuantNet g;
+        g.build(F_32, false);
+        g.start(gpuIndex);
+        g.fillQuery(query);
+        {
+            std::vector<float> positions(8u), slots(8u, 0.0f);
+            for (NnUint y = 0u; y < 8u; ++y) positions[y] = (float)y;
+            g.runStep(positions, slots, 8u, kRows, vRows);
+        }
+        for (NnUint pos = 8u; pos <= 40u; ++pos) {
+            std::vector<float> positions(1u, (float)pos);
+            std::vector<float> slots(1u, 0.0f);
+            g.runStep(positions, slots, 1u, kRows, vRows);
+        }
+        const bool okQ2 = g.device->convertKvBufferPair(
+            g.kBuf, g.vBuf,
+            sizeKvCacheK(F_Q2_KV, g.nSlots, seqLen, kvWidth),
+            sizeKvCacheV(F_Q2_KV, g.nSlots, seqLen, kvWidth),
+            kvWidth, g.nSlots, 41u);
+        if (!okQ2) throw std::runtime_error("CUDA PR14 F32->Q2 convertKvBufferPair returned false");
+        if (g.node.buffers[g.kBuf].size.floatType != F_Q2_KV) {
+            throw std::runtime_error("CUDA PR14 F32->Q2 conversion did not update buffer types");
+        }
+        g.segment->refreshPointers();
+        std::printf("CUDA PR14 convert F32->Q2: ok\n");
+        // Rollback replay across the seal boundary, then continue.
+        for (int step = 0; step < 2; ++step) {
+            const NnUint pos = step == 0 ? 30u : 31u;
+            std::vector<float> positions(1u, (float)pos);
+            std::vector<float> slots(1u, 0.0f);
+            g.lastPositions = positions;
+            g.lastSlots = slots;
+            g.runStep(positions, slots, 1u, kRows, vRows);
+        }
+        for (NnUint pos = 32u; pos <= 46u; ++pos) {
+            std::vector<float> positions(1u, (float)pos);
+            std::vector<float> slots(1u, 0.0f);
+            g.lastPositions = positions;
+            g.lastSlots = slots;
+            g.runStep(positions, slots, 1u, kRows, vRows);
+        }
+        {
+            std::vector<float> positions(1u, 46.0f);
+            std::vector<float> slots(1u, 0.0f);
+            std::vector<float> expected(g.maxBatch * g.qSliceD0, 0.0f);
+            NnMultiHeadAttOpConfig cfg{
+                g.nHeads, g.nHeads0, g.nKvHeads, g.headDim, g.SeqLen,
+                g.qSliceD0, g.kvDim0, g.qStart, g.qStride, g.kvStart, g.kvStride,
+                g.posPipe, g.qBuf, g.kBuf, g.vBuf, g.attBuf, g.slotPipe, g.SeqLen};
+            applyMultiheadAttKvExpected(expected, size2D(F_32, g.maxBatch, g.qSliceD0),
+                query, kRows, vRows, positions, slots, cfg, g.SeqLen, 1u);
+            std::vector<float> got;
+            g.readOutput(got);
+            std::vector<float> gotRow(got.begin(), got.begin() + g.qSliceD0);
+            std::vector<float> expectedRow(expected.begin(), expected.begin() + g.qSliceD0);
+            expectF32Near("CUDA PR14 Q2-demoted attention pos=46", gotRow, expectedRow, 0.05f);
+        }
+        g.release();
+    }
+
+    std::printf("CUDA PR14 KV convert/row-transfer tests: ok\n");
+}
+
 int main(int argc, char **argv) {
     NnUint gpuIndex = 0u;
     for (int i = 1; i < argc; ++i) {
@@ -2159,6 +2755,8 @@ int main(int argc, char **argv) {
         runPr10StaticMixedExecutorTest(gpuIndex);
         runPr11PlanRefreshTest(gpuIndex);
         runPr12CudaKvTransferTest(gpuIndex);
+        runPr13CudaMixedKvTest(gpuIndex);
+        runPr14CudaKvConvertRowTransferTest(gpuIndex);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "CUDA test failed: %s\n", e.what());
         return EXIT_FAILURE;

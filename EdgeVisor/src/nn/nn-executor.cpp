@@ -2152,8 +2152,12 @@ static bool convertExecutorKvBuffers(
         if (s >= segments.size()) continue;
         NnDeviceSegment *baseSeg = segments[s].get();
         if (baseSeg == nullptr) continue;
-        auto *cpuSeg = dynamic_cast<NnCpuDeviceSegment *>(baseSeg);
-        if (cpuSeg == nullptr || cpuSeg->device == nullptr) continue;
+        // Backend-neutral dispatch: any device-backed segment (CPU today, CUDA
+        // / Vulkan later) exposes its device through getDevice(), so the
+        // conversion below works for every backend that implements
+        // NnDevice::convertKvBufferPair.
+        NnDevice *segDevice = baseSeg->getDevice();
+        if (segDevice == nullptr) continue;
 
         NnSegmentConfig *seg = &nodeConfig->segments[s];
         for (NnUint i = 0; i < seg->nOps; ++i) {
@@ -2192,7 +2196,7 @@ static bool convertExecutorKvBuffers(
             }
 
             const auto t0 = std::chrono::steady_clock::now();
-            const bool ok = cpuSeg->device->convertKvBufferPair(kBuf, vBuf, newKSize, newVSize, kvWidth, kvSlotCount, filledThrough);
+            const bool ok = segDevice->convertKvBufferPair(kBuf, vBuf, newKSize, newVSize, kvWidth, kvSlotCount, filledThrough);
             const auto t1 = std::chrono::steady_clock::now();
             if (!ok) continue;
             convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();

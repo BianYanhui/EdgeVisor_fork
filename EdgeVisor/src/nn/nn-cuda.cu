@@ -1261,6 +1261,515 @@ __global__ static void multiheadAttValueF32Kernel(
     }
 }
 
+// ======================================================================================
+// KIVI-style quantized KV cache kernels (F_Q4_KV / F_Q2_KV)
+// ======================================================================================
+//
+// Buffer layouts mirror nn-quants.cpp / sizeKvCacheK:
+// - V cache: seqLen * kvSlotCount token rows of kvWidth channels; every row is
+//   kvWidth / 32 blocks of NnBlockQ4Kv (20B) / NnBlockQ2Kv (12B).
+// - K cache: per-slot image [meta 64B][sealed 32-token per-channel SoA groups]
+//   [32-token FP32 residual]; meta[0] ("sealedThrough") counts sealed tokens
+//   and is always a multiple of 32.
+
+#define NN_CUDA_KV_K_META_BYTES 64u
+#define NN_CUDA_KV_Q4_GROUP_BYTES 20u
+#define NN_CUDA_KV_Q2_GROUP_BYTES 12u
+
+__device__ static inline float cudaWarpReduceMin(float v) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xffffffffu, v, offset));
+    }
+    return v;
+}
+
+// Asymmetric min/max quantization of one 32-element group (device twin of
+// quantizeKvCodes in nn-quants.cpp).
+template <int BITS>
+__device__ static inline void cudaKvQuantCodes32(const float *x, unsigned short *dOut, unsigned short *mOut, unsigned char *codes) {
+    const float qmax = BITS == 4 ? 15.0f : 3.0f;
+    float vmin = x[0];
+    float vmax = x[0];
+    for (NnUint j = 1; j < KV_QUANT_GROUP_SIZE; j++) {
+        const float v = x[j];
+        vmin = v < vmin ? v : vmin;
+        vmax = v > vmax ? v : vmax;
+    }
+    *dOut = 0;
+    *mOut = 0;
+    for (NnUint j = 0; j < KV_QUANT_GROUP_SIZE; j++) codes[j] = 0;
+    if (vmax - vmin < 1e-8f) {
+        *mOut = cudaFloatToHalfBits(vmin);
+        return;
+    }
+    *mOut = cudaFloatToHalfBits(vmin);
+    const float mVal = cudaHalfBitsToFloat(*mOut);
+    *dOut = cudaFloatToHalfBits((vmax - mVal) / qmax);
+    const float scale = cudaHalfBitsToFloat(*dOut);
+    if (scale <= 0.0f) return; // degenerate scale: keep all codes at zero
+    for (NnUint j = 0; j < KV_QUANT_GROUP_SIZE; j++) {
+        float q = roundf((x[j] - mVal) / scale);
+        q = q < 0.0f ? 0.0f : q;
+        q = q > qmax ? qmax : q;
+        codes[j] = (unsigned char)q;
+    }
+}
+
+// Quantize one channel column of 32 values into the K group SoA layout.
+template <int BITS>
+__device__ static inline void cudaKvSealChannel(NnByte *groupPtr, NnUint groupWidth, NnUint channel, const float *vals) {
+    unsigned short dBits = 0;
+    unsigned short mBits = 0;
+    unsigned char codes[KV_QUANT_GROUP_SIZE];
+    cudaKvQuantCodes32<BITS>(vals, &dBits, &mBits, codes);
+    ((unsigned short *)groupPtr)[channel] = dBits;
+    ((unsigned short *)groupPtr)[groupWidth + channel] = mBits;
+    unsigned int *words = (unsigned int *)(groupPtr + (NnSize)groupWidth * 4u);
+    const NnUint mask = BITS == 4 ? 0xFu : 0x3u;
+    for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) {
+        const NnUint w = BITS == 4 ? t / 8u : t / 16u;
+        const NnUint shift = BITS == 4 ? (t % 8u) * 4u : (t % 16u) * 2u;
+        unsigned int *wp = words + (NnSize)w * groupWidth + channel;
+        *wp = (*wp & ~(mask << shift)) | (((unsigned int)codes[t] & mask) << shift);
+    }
+}
+
+// Dequantize one (channel, token) element out of a K group SoA image.
+template <int BITS>
+__device__ static inline float cudaKvGroupDequantChannelToken(const NnByte *groupPtr, NnUint groupWidth, NnUint channel, NnUint token) {
+    const float dVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[channel]);
+    const float mVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[groupWidth + channel]);
+    const unsigned int *words = (const unsigned int *)(groupPtr + (NnSize)groupWidth * 4u);
+    const NnUint w = BITS == 4 ? token / 8u : token / 16u;
+    const NnUint shift = BITS == 4 ? (token % 8u) * 4u : (token % 16u) * 2u;
+    const unsigned int code = (words[(NnSize)w * groupWidth + channel] >> shift) & (BITS == 4 ? 0xFu : 0x3u);
+    return mVal + (float)code * dVal;
+}
+
+// Dequantize one element out of a V quantized block.
+template <int BITS>
+__device__ static inline float cudaKvVBlockDequantElem(const NnByte *blockPtr, NnUint elem) {
+    const float dVal = cudaHalfBitsToFloat(((const unsigned short *)blockPtr)[0]);
+    const float mVal = cudaHalfBitsToFloat(((const unsigned short *)blockPtr)[1]);
+    unsigned int code;
+    if (BITS == 4) {
+        const unsigned char b = blockPtr[4u + elem / 2u];
+        code = (elem & 1u) ? (unsigned int)(b >> 4) : (unsigned int)(b & 0xFu);
+    } else {
+        const unsigned char b = blockPtr[4u + elem / 4u];
+        code = (b >> ((elem % 4u) * 2u)) & 0x3u;
+    }
+    return mVal + (float)code * dVal;
+}
+
+// One warp per 32-channel block: warp-shuffle min/max, quantize the lane
+// value, and pack codes exactly like packKvBlockCodes (even index low nibble /
+// 2-bit pairs). blockDim.x must be 32.
+template <int BITS>
+__device__ static inline void cudaKvWarpQuantizeBlock(NnByte *blockPtr, float v) {
+    const float qmax = BITS == 4 ? 15.0f : 3.0f;
+    const float vmin = cudaWarpReduceMin(v);
+    const float vmax = cudaWarpReduceMax(v);
+    unsigned short dBits = 0;
+    unsigned short mBits = 0;
+    unsigned int code = 0;
+    if (vmax - vmin < 1e-8f) {
+        mBits = cudaFloatToHalfBits(vmin);
+    } else {
+        mBits = cudaFloatToHalfBits(vmin);
+        const float mVal = cudaHalfBitsToFloat(mBits);
+        dBits = cudaFloatToHalfBits((vmax - mVal) / qmax);
+        const float scale = cudaHalfBitsToFloat(dBits);
+        if (scale > 0.0f) {
+            float q = roundf((v - mVal) / scale);
+            q = q < 0.0f ? 0.0f : q;
+            q = q > qmax ? qmax : q;
+            code = (unsigned int)q;
+        }
+    }
+    if (threadIdx.x == 0u) {
+        ((unsigned short *)blockPtr)[0] = dBits;
+        ((unsigned short *)blockPtr)[1] = mBits;
+    }
+    const unsigned int full = 0xffffffffu;
+    if (BITS == 4) {
+        const unsigned int partner = __shfl_sync(full, code, threadIdx.x ^ 1u);
+        if ((threadIdx.x & 1u) == 0u)
+            blockPtr[4u + threadIdx.x / 2u] = (unsigned char)((code & 0xFu) | ((partner & 0xFu) << 4));
+    } else {
+        const unsigned int base = threadIdx.x & ~3u;
+        const unsigned int c1 = __shfl_sync(full, code, base + 1u);
+        const unsigned int c2 = __shfl_sync(full, code, base + 2u);
+        const unsigned int c3 = __shfl_sync(full, code, base + 3u);
+        if ((threadIdx.x & 3u) == 0u)
+            blockPtr[4u + threadIdx.x / 4u] = (unsigned char)((code & 0x3u) | ((c1 & 0x3u) << 2) | ((c2 & 0x3u) << 4) | ((c3 & 0x3u) << 6));
+    }
+}
+
+// OP_SHIFT KV_ROLE_V: one warp quantizes one 32-channel block of one token row.
+template <int BITS>
+__global__ static void shiftQuantVKvKernel(
+    const NnByte *inputBase,
+    NnPointerLayout input,
+    NnByte *outputBase,
+    const float *indexes,
+    const float *slots,
+    NnUint kvSlotStride,
+    NnUint kvWidth,
+    NnUint colStart,
+    NnUint rowBytes,
+    NnUint batchSize) {
+    const NnUint blockCol = blockIdx.x;
+    const NnUint y = blockIdx.y;
+    if (y >= batchSize) return;
+    const NnUint lane = threadIdx.x; // blockDim.x == 32
+    const NnUint pos = (NnUint)indexes[y];
+    const NnUint slotId = (kvSlotStride != 0u) ? (NnUint)slots[y] : 0u;
+    const NnSize row = (NnSize)slotId * (NnSize)kvSlotStride + (NnSize)pos;
+    const float v = ((const float *)cudaRowBase((NnByte *)inputBase, input, 0u, y))[blockCol * KV_QUANT_GROUP_SIZE + lane];
+    NnByte *blockPtr = outputBase + (NnSize)row * (NnSize)rowBytes
+        + (NnSize)((colStart / KV_QUANT_GROUP_SIZE) + blockCol) * (BITS == 4 ? NN_CUDA_KV_Q4_GROUP_BYTES : NN_CUDA_KV_Q2_GROUP_BYTES);
+    cudaKvWarpQuantizeBlock<BITS>(blockPtr, v);
+}
+
+// Unseal one sealed K group back into the FP32 residual window (channels
+// [colStart, colStart + nCols)) and rewind the slot's seal cursor.
+template <int BITS>
+__global__ static void unsealKGroupCudaKernel(
+    NnByte *slotBase,
+    NnUint groupWidth,
+    NnUint colStart,
+    NnUint nCols,
+    NnUint groupIndex,
+    NnUint groupBytes,
+    float *residual) {
+    const NnUint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < nCols) {
+        const NnByte *groupPtr = slotBase + NN_CUDA_KV_K_META_BYTES + (NnSize)groupIndex * (NnSize)groupBytes;
+        const NnUint channel = colStart + j;
+        const float dVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[channel]);
+        const float mVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[groupWidth + channel]);
+        const unsigned int *words = (const unsigned int *)(groupPtr + (NnSize)groupWidth * 4u);
+        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) {
+            const NnUint w = BITS == 4 ? t / 8u : t / 16u;
+            const NnUint shift = BITS == 4 ? (t % 8u) * 4u : (t % 16u) * 2u;
+            const unsigned int code = (words[(NnSize)w * groupWidth + channel] >> shift) & (BITS == 4 ? 0xFu : 0x3u);
+            residual[(NnSize)t * (NnSize)groupWidth + channel] = mVal + (float)code * dVal;
+        }
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        *(unsigned int *)slotBase = (unsigned int)(groupIndex * KV_QUANT_GROUP_SIZE);
+    }
+}
+
+// Copy one FP32 input row into the K residual window.
+__global__ static void shiftCopyKResidualKernel(
+    const NnByte *inputBase,
+    NnPointerLayout input,
+    NnUint batchIndex,
+    float *residual,
+    NnUint kvWidth,
+    NnUint colStart,
+    NnUint nCols,
+    NnUint tInGroup) {
+    const NnUint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= nCols) return;
+    const float *in = (const float *)cudaRowBase((NnByte *)inputBase, input, 0u, batchIndex);
+    residual[(NnSize)tInGroup * (NnSize)kvWidth + colStart + j] = in[j];
+}
+
+// Seal one K group: quantize the 32-token FP32 residual column per channel
+// into the SoA group image and (optionally) advance the seal cursor in meta[0].
+template <int BITS>
+__global__ static void sealKGroupCudaKernel(
+    const float *residual,
+    NnUint residualRowStride,
+    NnByte *slotBase,
+    NnUint groupWidth,
+    NnUint colStart,
+    NnUint nCols,
+    NnUint groupIndex,
+    NnUint groupBytes,
+    unsigned int *metaPtr,
+    NnUint sealedValue) {
+    const NnUint j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < nCols) {
+        float vals[KV_QUANT_GROUP_SIZE];
+        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++)
+            vals[t] = residual[(NnSize)t * (NnSize)residualRowStride + colStart + j];
+        NnByte *groupPtr = slotBase + NN_CUDA_KV_K_META_BYTES + (NnSize)groupIndex * (NnSize)groupBytes;
+        cudaKvSealChannel<BITS>(groupPtr, groupWidth, colStart + j, vals);
+    }
+    if (metaPtr != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) {
+        *metaPtr = (unsigned int)sealedValue;
+    }
+}
+
+__global__ static void writeU32CudaKernel(unsigned int *dst, unsigned int v) {
+    *dst = v;
+}
+
+// OP_MULTIHEAD_ATT score pass over a quantized K cache. Sealed groups are
+// dequantized straight from their SoA image (dot(q, m + d*code)); the
+// still-unsealed tail reads the FP32 residual window directly.
+template <int BITS>
+__global__ static void multiheadAttScoreKvKernel(
+    const float *positions,
+    const float *slots,
+    const float *query,
+    NnByte *keyCacheBase,
+    float *att,
+    NnMultiHeadAttOpConfig config,
+    NnUint kvWidth,
+    NnUint kPerSlotBytes,
+    NnUint nGroups,
+    NnUint groupBytes,
+    NnUint batchSize) {
+    __shared__ float sQuery[NN_CUDA_MHA_SHARED_QUERY_DIM];
+    __shared__ float reduce[32];
+    const NnUint h = blockIdx.x;
+    const NnUint y = blockIdx.y;
+    if (h >= config.nHeads0 || y >= batchSize) return;
+    const NnUint pos = (NnUint)positions[y];
+    const NnUint slotId = (config.kvSlotStride != 0u) ? (NnUint)slots[y] : 0u;
+    NnUint qOffset = 0u;
+    NnUint kvOffset = 0u;
+    NnUint attOffset = 0u;
+    cudaMhaOffsets(config, h, y, &qOffset, &kvOffset, &attOffset);
+    const NnByte *slotBase = keyCacheBase + (NnSize)slotId * (NnSize)kPerSlotBytes;
+    const NnUint sealedMeta = *(const unsigned int *)slotBase;
+    const NnUint sealedTokens = ((pos + 1u) / KV_QUANT_GROUP_SIZE) * KV_QUANT_GROUP_SIZE;
+    const NnUint sealedCapped = sealedTokens < sealedMeta ? sealedTokens : sealedMeta;
+    const NnUint nSealedGroups = sealedCapped / KV_QUANT_GROUP_SIZE;
+    const NnByte *groupsBase = slotBase + NN_CUDA_KV_K_META_BYTES;
+    const float *residual = (const float *)(groupsBase + (NnSize)nGroups * (NnSize)groupBytes);
+    const NnUint headDim = config.headDim;
+    const bool sharedQuery = headDim <= NN_CUDA_MHA_SHARED_QUERY_DIM;
+    if (sharedQuery) {
+        for (NnUint i = threadIdx.x; i < headDim; i += blockDim.x) {
+            sQuery[i] = query[qOffset + i];
+        }
+        __syncthreads();
+    }
+    const float invHeadDimRoot = rsqrtf((float)headDim);
+    float acc[KV_QUANT_GROUP_SIZE];
+    for (NnUint g = 0; g < nSealedGroups; g++) {
+        const NnByte *groupPtr = groupsBase + (NnSize)g * (NnSize)groupBytes;
+        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) acc[t] = 0.0f;
+        for (NnUint c = threadIdx.x; c < headDim; c += blockDim.x) {
+            const NnUint channel = kvOffset + c;
+            const float dVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[channel]);
+            const float mVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[kvWidth + channel]);
+            const float qv = sharedQuery ? sQuery[c] : query[qOffset + c];
+            const unsigned int *words = (const unsigned int *)(groupPtr + (NnSize)kvWidth * 4u);
+            if (BITS == 4) {
+                #pragma unroll
+                for (NnUint w = 0; w < 4u; w++) {
+                    const unsigned int word = words[(NnSize)w * kvWidth + channel];
+                    const NnUint t0 = w * 8u;
+                    #pragma unroll
+                    for (NnUint b = 0; b < 8u; b++)
+                        acc[t0 + b] += qv * (mVal + (float)((word >> (b * 4u)) & 0xFu) * dVal);
+                }
+            } else {
+                #pragma unroll
+                for (NnUint w = 0; w < 2u; w++) {
+                    const unsigned int word = words[(NnSize)w * kvWidth + channel];
+                    const NnUint t0 = w * 16u;
+                    #pragma unroll
+                    for (NnUint b = 0; b < 16u; b++)
+                        acc[t0 + b] += qv * (mVal + (float)((word >> (b * 2u)) & 0x3u) * dVal);
+                }
+            }
+        }
+        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) {
+            att[attOffset + g * KV_QUANT_GROUP_SIZE + t] = cudaBlockReduceSum(acc[t], reduce) * invHeadDimRoot;
+        }
+    }
+    for (NnUint t = sealedCapped; t <= pos; t++) {
+        float part = 0.0f;
+        for (NnUint c = threadIdx.x; c < headDim; c += blockDim.x) {
+            const float qv = sharedQuery ? sQuery[c] : query[qOffset + c];
+            part += qv * residual[(NnSize)(t % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + kvOffset + c];
+        }
+        att[attOffset + t] = cudaBlockReduceSum(part, reduce) * invHeadDimRoot;
+    }
+}
+
+// OP_MULTIHEAD_ATT value pass over a quantized V cache: every channel thread
+// dequantizes the V row blocks on the fly while accumulating.
+template <int BITS>
+__global__ static void multiheadAttValueKvKernel(
+    NnByte *outputBase,
+    NnPointerLayout output,
+    const float *positions,
+    const float *slots,
+    NnByte *valueCacheBase,
+    const float *att,
+    NnMultiHeadAttOpConfig config,
+    NnUint kvWidth,
+    NnUint vRowsPerSlot,
+    NnUint vRowBytes,
+    NnUint batchSize) {
+    const NnUint h = blockIdx.x;
+    const NnUint y = blockIdx.y;
+    if (h >= config.nHeads0 || y >= batchSize) return;
+    const NnUint pos = (NnUint)positions[y];
+    const NnUint slotId = (config.kvSlotStride != 0u) ? (NnUint)slots[y] : 0u;
+    NnUint qOffset = 0u;
+    NnUint kvOffset = 0u;
+    NnUint attOffset = 0u;
+    cudaMhaOffsets(config, h, y, &qOffset, &kvOffset, &attOffset);
+    (void)qOffset;
+    (void)kvWidth;
+    float *out = (float *)cudaRowBase(outputBase, output, 0u, y) + h * config.headDim;
+    const NnByte *vSlotBase = valueCacheBase + (NnSize)slotId * (NnSize)vRowsPerSlot * (NnSize)vRowBytes;
+    const NnUint blockBytes = BITS == 4 ? NN_CUDA_KV_Q4_GROUP_BYTES : NN_CUDA_KV_Q2_GROUP_BYTES;
+    for (NnUint c = threadIdx.x; c < config.headDim; c += blockDim.x) {
+        const NnUint ch = kvOffset + c;
+        const NnUint bIdx = ch / KV_QUANT_GROUP_SIZE;
+        const NnUint elem = ch % KV_QUANT_GROUP_SIZE;
+        float acc2 = 0.0f;
+        for (NnUint p = 0u; p <= pos; ++p) {
+            const NnByte *blockPtr = vSlotBase + (NnSize)p * (NnSize)vRowBytes + (NnSize)bIdx * blockBytes;
+            acc2 += att[attOffset + p] * cudaKvVBlockDequantElem<BITS>(blockPtr, elem);
+        }
+        out[c] = acc2;
+    }
+}
+
+// ---- Mixed-precision KV conversion kernels (convertKvBufferPair) ----------
+
+// Q2 -> Q4: re-pack one sealed K group channel column.
+__global__ static void convertKGroupQ2ToQ4CudaKernel(
+    const NnByte *srcGroupsBase,
+    NnUint srcGroupBytes,
+    NnByte *dstGroupsBase,
+    NnUint dstGroupBytes,
+    NnUint groupWidth,
+    NnUint groupIndex) {
+    const NnUint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= groupWidth) return;
+    const NnByte *src = srcGroupsBase + (NnSize)groupIndex * (NnSize)srcGroupBytes;
+    NnByte *dst = dstGroupsBase + (NnSize)groupIndex * (NnSize)dstGroupBytes;
+    float vals[KV_QUANT_GROUP_SIZE];
+    for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++)
+        vals[t] = cudaKvGroupDequantChannelToken<2>(src, groupWidth, channel, t);
+    cudaKvSealChannel<4>(dst, groupWidth, channel, vals);
+}
+
+// Q2 -> Q4: re-pack one V block (one warp).
+__global__ static void convertVRowQ2ToQ4CudaKernel(
+    const NnByte *srcBase,
+    NnUint srcRowBytes,
+    NnByte *dstBase,
+    NnUint dstRowBytes,
+    NnUint blockCols) {
+    const NnUint blockCol = blockIdx.x;
+    const NnUint row = blockIdx.y;
+    if (blockCol >= blockCols) return;
+    const NnUint lane = threadIdx.x;
+    const NnByte *src = srcBase + (NnSize)row * (NnSize)srcRowBytes + (NnSize)blockCol * NN_CUDA_KV_Q2_GROUP_BYTES;
+    const float v = cudaKvVBlockDequantElem<2>(src, lane);
+    NnByte *dst = dstBase + (NnSize)row * (NnSize)dstRowBytes + (NnSize)blockCol * NN_CUDA_KV_Q4_GROUP_BYTES;
+    cudaKvWarpQuantizeBlock<4>(dst, v);
+}
+
+// quant -> F_32: expand one sealed K group into FP32 token rows.
+template <int BITS>
+__global__ static void dequantKGroupToF32RowsKernel(
+    const NnByte *srcGroupsBase,
+    NnUint groupBytes,
+    float *dstRows,
+    NnUint dstRowStride,
+    NnUint groupWidth,
+    NnUint groupIndex,
+    NnUint maxTokens) {
+    const NnUint channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= groupWidth) return;
+    const NnByte *groupPtr = srcGroupsBase + (NnSize)groupIndex * (NnSize)groupBytes;
+    const NnUint nTokens = maxTokens < KV_QUANT_GROUP_SIZE ? maxTokens : KV_QUANT_GROUP_SIZE;
+    for (NnUint t = 0; t < nTokens; t++) {
+        dstRows[(NnSize)(groupIndex * KV_QUANT_GROUP_SIZE + t) * (NnSize)dstRowStride + channel] =
+            cudaKvGroupDequantChannelToken<BITS>(groupPtr, groupWidth, channel, t);
+    }
+}
+
+// Copy K residual rows [startRow, endRow) into plain FP32 token rows.
+__global__ static void copyKResidualToF32RowsKernel(
+    const float *residual,
+    NnUint residualRowStride,
+    float *dstRows,
+    NnUint dstRowStride,
+    NnUint startRow,
+    NnUint endRow,
+    NnUint kvWidth) {
+    const NnSize idx = (NnSize)blockIdx.x * blockDim.x + threadIdx.x;
+    const NnUint rows = endRow > startRow ? endRow - startRow : 0u;
+    const NnSize total = (NnSize)rows * (NnSize)kvWidth;
+    if (idx >= total) return;
+    const NnUint r = (NnUint)(idx / (NnSize)kvWidth);
+    const NnUint c = (NnUint)(idx % (NnSize)kvWidth);
+    dstRows[(NnSize)(startRow + r) * (NnSize)dstRowStride + c] =
+        residual[(NnSize)((startRow + r) % KV_QUANT_GROUP_SIZE) * (NnSize)residualRowStride + c];
+}
+
+// Copy plain FP32 token rows [startRow, endRow) into the K residual window.
+__global__ static void copyF32RowsToKResidualKernel(
+    const float *srcRows,
+    NnUint srcRowStride,
+    float *residual,
+    NnUint residualRowStride,
+    NnUint startRow,
+    NnUint endRow,
+    NnUint kvWidth) {
+    const NnSize idx = (NnSize)blockIdx.x * blockDim.x + threadIdx.x;
+    const NnUint rows = endRow > startRow ? endRow - startRow : 0u;
+    const NnSize total = (NnSize)rows * (NnSize)kvWidth;
+    if (idx >= total) return;
+    const NnUint r = (NnUint)(idx / (NnSize)kvWidth);
+    const NnUint c = (NnUint)(idx % (NnSize)kvWidth);
+    residual[(NnSize)((startRow + r) % KV_QUANT_GROUP_SIZE) * (NnSize)residualRowStride + c] =
+        srcRows[(NnSize)(startRow + r) * (NnSize)srcRowStride + c];
+}
+
+// quant -> F_32: dequantize one V block row (one warp).
+template <int BITS>
+__global__ static void dequantVRowBlocksKernel(
+    const NnByte *srcBase,
+    NnUint srcRowBytes,
+    float *dstRows,
+    NnUint dstRowStride,
+    NnUint blockCols) {
+    const NnUint blockCol = blockIdx.x;
+    const NnUint row = blockIdx.y;
+    if (blockCol >= blockCols) return;
+    const NnUint lane = threadIdx.x;
+    const NnByte *blockPtr = srcBase + (NnSize)row * (NnSize)srcRowBytes
+        + (NnSize)blockCol * (BITS == 4 ? NN_CUDA_KV_Q4_GROUP_BYTES : NN_CUDA_KV_Q2_GROUP_BYTES);
+    dstRows[(NnSize)row * (NnSize)dstRowStride + (NnSize)blockCol * KV_QUANT_GROUP_SIZE + lane] =
+        cudaKvVBlockDequantElem<BITS>(blockPtr, lane);
+}
+
+// F_32 -> quant: quantize one V block row (one warp).
+template <int BITS>
+__global__ static void quantizeVRowBlocksKernel(
+    const float *srcRows,
+    NnUint srcRowStride,
+    NnByte *dstBase,
+    NnUint dstRowBytes,
+    NnUint blockCols) {
+    const NnUint blockCol = blockIdx.x;
+    const NnUint row = blockIdx.y;
+    if (blockCol >= blockCols) return;
+    const NnUint lane = threadIdx.x;
+    const float v = srcRows[(NnSize)row * (NnSize)srcRowStride + (NnSize)blockCol * KV_QUANT_GROUP_SIZE + lane];
+    NnByte *blockPtr = dstBase + (NnSize)row * (NnSize)dstRowBytes
+        + (NnSize)blockCol * (BITS == 4 ? NN_CUDA_KV_Q4_GROUP_BYTES : NN_CUDA_KV_Q2_GROUP_BYTES);
+    cudaKvWarpQuantizeBlock<BITS>(blockPtr, v);
+}
+
 __device__ static inline float q80q40BlockDot(const NnBlockQ80 *xb, const NnBlockQ40 *wb) {
     return (float)cudaQ80Q40DotGlobal(xb, wb) * cudaHalfBitsToFloat(xb->d) * cudaHalfBitsToFloat(wb->d);
 }
@@ -1952,6 +2461,212 @@ void NnCudaDevice::readBuffer(NnUint bufferIndex, NnByte *hostData, NnSize offse
 void NnCudaDevice::synchronize() {
     NN_CUDA_CHECK(cudaSetDevice((int)gpuIndex));
     NN_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)stream));
+}
+
+// --- Mixed-precision KV cache support --------------------------------------
+
+NnUint NnCudaDevice::getKvKSealedThrough(NnUint bufferIndex, NnUint slotId) const {
+    const auto it = kvKSealedThrough.find(((unsigned long long)bufferIndex << 32) | (unsigned long long)slotId);
+    return it != kvKSealedThrough.end() ? it->second : 0u;
+}
+
+void NnCudaDevice::setKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint sealedThrough) {
+    kvKSealedThrough[((unsigned long long)bufferIndex << 32) | (unsigned long long)slotId] = sealedThrough;
+}
+
+// Host view of a slot's sealedThrough counter: the mirror when it exists, a
+// one-off 4-byte device read otherwise (e.g. caches filled before the mirror
+// existed). The read result seeds the mirror.
+NnUint NnCudaDevice::readKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint kPerSlotBytes) {
+    const unsigned long long key = ((unsigned long long)bufferIndex << 32) | (unsigned long long)slotId;
+    const auto it = kvKSealedThrough.find(key);
+    if (it != kvKSealedThrough.end()) return it->second;
+    std::uint32_t v = 0u;
+    if (nodeConfig != nullptr && bufferIndex < nodeConfig->nBuffers && kPerSlotBytes >= 4u) {
+        readBuffer(bufferIndex, (NnByte *)&v, (NnSize)slotId * (NnSize)kPerSlotBytes, sizeof(v));
+    }
+    kvKSealedThrough[key] = (NnUint)v;
+    return (NnUint)v;
+}
+
+bool NnCudaDevice::convertKvBufferPair(NnUint kBufferIndex, NnUint vBufferIndex, const NnSize3D &newKSize, const NnSize3D &newVSize, NnUint kvWidth, NnUint kvSlotCount, NnUint filledThrough) {
+    if (nodeConfig == nullptr || kBufferIndex >= nodeConfig->nBuffers || vBufferIndex >= nodeConfig->nBuffers) return false;
+    const NnSize3D &kOld = nodeConfig->buffers[kBufferIndex].size;
+    const NnSize3D &vOld = nodeConfig->buffers[vBufferIndex].size;
+    const NnFloatType srcType = kOld.floatType;
+    const NnFloatType dstType = newKSize.floatType;
+    if (srcType == dstType) return false;
+    if (vOld.floatType != srcType || newVSize.floatType != dstType) return false;
+    if (kvWidth == 0u || kvSlotCount == 0u || (kvWidth % KV_QUANT_GROUP_SIZE) != 0u) return false;
+
+    const bool srcQuant = isKvQuantFloatType(srcType);
+    const bool dstQuant = isKvQuantFloatType(dstType);
+    // Same conversion matrix as the CPU backend: Q2 -> Q4 in-place re-packing,
+    // quant -> F_32 promotion, F_32 -> quant demotion. Q4 -> Q2 is rejected.
+    if (srcQuant && dstQuant && !(srcType == F_Q2_KV && dstType == F_Q4_KV)) return false;
+
+    const NnUint seqLen = (NnUint)((NnSize)newVSize.y / (NnSize)kvSlotCount);
+    if (seqLen == 0u || (NnSize)seqLen * (NnSize)kvSlotCount != (NnSize)newVSize.y) return false;
+    const NnUint filled = filledThrough < seqLen ? filledThrough : seqLen;
+
+    cudaStream_t stream = (cudaStream_t)getStream();
+    const NnCudaLaunchConfig &launch = getLaunchConfig();
+    const unsigned int elementwiseBlock = (unsigned int)launch.elementwiseBlockSize;
+    const NnSize metaBytes = NN_CUDA_KV_K_META_BYTES;
+    const NnUint group32 = KV_QUANT_GROUP_SIZE;
+
+    NnCudaBuffer *oldK = data.buffers[kBufferIndex].get();
+    NnCudaBuffer *oldV = data.buffers[vBufferIndex].get();
+    if (oldK == nullptr || oldV == nullptr) return false;
+
+    std::unique_ptr<NnCudaBuffer> newK(new NnCudaBuffer(nodeConfig->buffers[kBufferIndex].name, newKSize.nBytes));
+    std::unique_ptr<NnCudaBuffer> newV(new NnCudaBuffer(nodeConfig->buffers[vBufferIndex].name, newVSize.nBytes));
+
+    if (srcQuant && dstQuant) {
+        // Q2 -> Q4: K groups re-pack group by group, the FP32 residual window
+        // copies verbatim, V rows re-pack block by block. No full FP32 tensor
+        // is ever materialized.
+        const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+        const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+        const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+        const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+        const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+        const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+        for (NnUint slot = 0; slot < kvSlotCount; slot++) {
+            NnByte *srcSlot = (NnByte *)oldK->data() + (NnSize)slot * srcPerSlot;
+            NnByte *dstSlot = (NnByte *)newK->data() + (NnSize)slot * dstPerSlot;
+            const NnUint sealedSrc = readKvKSealedThrough(kBufferIndex, slot, (NnUint)srcPerSlot);
+            const NnUint nSealedGroups = ((sealedSrc < (NnUint)filled ? sealedSrc : (NnUint)filled) / group32);
+            if (nSealedGroups > dstNGroups) throw std::runtime_error("CUDA KV convert: sealed groups exceed destination capacity");
+            const NnByte *srcGroups = srcSlot + metaBytes;
+            NnByte *dstGroups = dstSlot + metaBytes;
+            for (NnUint g = 0; g < nSealedGroups; g++) {
+                convertKGroupQ2ToQ4CudaKernel<<<cudaBlocks(kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                    srcGroups, (NnUint)srcGroupBytes, dstGroups, (NnUint)dstGroupBytes, kvWidth, g);
+                NN_CUDA_CHECK(cudaGetLastError());
+            }
+            // Seal cursor and FP32 residual window carry over.
+            writeU32CudaKernel<<<1u, 1u, 0, stream>>>((unsigned int *)dstSlot, (unsigned int)(nSealedGroups * group32));
+            NN_CUDA_CHECK(cudaGetLastError());
+            const NnByte *srcResidual = srcGroups + (NnSize)srcNGroups * srcGroupBytes;
+            NnByte *dstResidual = dstGroups + (NnSize)dstNGroups * dstGroupBytes;
+            NN_CUDA_CHECK(cudaMemcpyAsync(dstResidual, srcResidual, kvCacheKResidualBytes(kvWidth), cudaMemcpyDeviceToDevice, stream));
+            setKvKSealedThrough(kBufferIndex, slot, nSealedGroups * group32);
+        }
+        const NnUint blockCols = kvWidth / group32;
+        if (filled != 0u && blockCols != 0u) {
+            dim3 vGrid(blockCols, filled, 1u);
+            convertVRowQ2ToQ4CudaKernel<<<vGrid, 32u, 0, stream>>>(
+                (const NnByte *)oldV->data(), (NnUint)getBytes(srcType, kvWidth),
+                (NnByte *)newV->data(), (NnUint)getBytes(dstType, kvWidth),
+                blockCols);
+            NN_CUDA_CHECK(cudaGetLastError());
+        }
+    } else if (srcQuant) {
+        // quant -> F_32 promotion: sealed K groups expand into FP32 token rows
+        // group by group, the unsealed tail copies from the residual window,
+        // V rows dequantize row by row.
+        const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+        const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+        const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+        for (NnUint slot = 0; slot < kvSlotCount; slot++) {
+            NnByte *srcSlot = (NnByte *)oldK->data() + (NnSize)slot * srcPerSlot;
+            float *dstRows = (float *)((NnByte *)newK->data() + (NnSize)slot * (NnSize)seqLen * (NnSize)kvWidth * sizeof(float));
+            const NnUint sealedSrc = readKvKSealedThrough(kBufferIndex, slot, (NnUint)srcPerSlot);
+            const NnUint nSealedGroups = ((sealedSrc < (NnUint)filled ? sealedSrc : (NnUint)filled) / group32);
+            const NnByte *srcGroups = srcSlot + metaBytes;
+            for (NnUint g = 0; g < nSealedGroups; g++) {
+                if (srcType == F_Q4_KV) {
+                    dequantKGroupToF32RowsKernel<4><<<cudaBlocks(kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        srcGroups, (NnUint)srcGroupBytes, dstRows, kvWidth, kvWidth, g, group32);
+                } else {
+                    dequantKGroupToF32RowsKernel<2><<<cudaBlocks(kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        srcGroups, (NnUint)srcGroupBytes, dstRows, kvWidth, kvWidth, g, group32);
+                }
+                NN_CUDA_CHECK(cudaGetLastError());
+            }
+            const float *srcResidual = (const float *)(srcGroups + (NnSize)srcNGroups * srcGroupBytes);
+            if (filled > nSealedGroups * group32) {
+                copyKResidualToF32RowsKernel<<<cudaBlocks((NnSize)(filled - nSealedGroups * group32) * kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                    srcResidual, kvWidth, dstRows, kvWidth,
+                    nSealedGroups * group32, filled, kvWidth);
+                NN_CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        const NnUint blockCols = kvWidth / group32;
+        if (filled != 0u && blockCols != 0u) {
+            dim3 vGrid(blockCols, filled, 1u);
+            if (srcType == F_Q4_KV) {
+                dequantVRowBlocksKernel<4><<<vGrid, 32u, 0, stream>>>(
+                    (const NnByte *)oldV->data(), (NnUint)getBytes(srcType, kvWidth),
+                    (float *)newV->data(), kvWidth, blockCols);
+            } else {
+                dequantVRowBlocksKernel<2><<<vGrid, 32u, 0, stream>>>(
+                    (const NnByte *)oldV->data(), (NnUint)getBytes(srcType, kvWidth),
+                    (float *)newV->data(), kvWidth, blockCols);
+            }
+            NN_CUDA_CHECK(cudaGetLastError());
+        }
+    } else {
+        // F_32 -> quant demotion: full K groups seal straight from the FP32
+        // rows, the remaining tail lands in the new FP32 residual window, and
+        // V rows quantize row by row.
+        const NnUint nFullGroups = filled / group32;
+        const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+        const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+        const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+        for (NnUint slot = 0; slot < kvSlotCount; slot++) {
+            const float *srcRows = (const float *)((NnByte *)oldK->data() + (NnSize)slot * (NnSize)seqLen * (NnSize)kvWidth * sizeof(float));
+            NnByte *dstSlot = (NnByte *)newK->data() + (NnSize)slot * dstPerSlot;
+            NnByte *dstGroups = dstSlot + metaBytes;
+            for (NnUint g = 0; g < nFullGroups; g++) {
+                if (dstType == F_Q4_KV) {
+                    sealKGroupCudaKernel<4><<<cudaBlocks(kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        srcRows, kvWidth, dstSlot, kvWidth, 0u, kvWidth, g,
+                        (NnUint)dstGroupBytes, nullptr, 0u);
+                } else {
+                    sealKGroupCudaKernel<2><<<cudaBlocks(kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        srcRows, kvWidth, dstSlot, kvWidth, 0u, kvWidth, g,
+                        (NnUint)dstGroupBytes, nullptr, 0u);
+                }
+                NN_CUDA_CHECK(cudaGetLastError());
+            }
+            writeU32CudaKernel<<<1u, 1u, 0, stream>>>((unsigned int *)dstSlot, (unsigned int)(nFullGroups * group32));
+            NN_CUDA_CHECK(cudaGetLastError());
+            float *dstResidual = (float *)(dstGroups + (NnSize)dstNGroups * dstGroupBytes);
+            if (filled > nFullGroups * group32) {
+                copyF32RowsToKResidualKernel<<<cudaBlocks((NnSize)(filled - nFullGroups * group32) * kvWidth, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                    srcRows, kvWidth, dstResidual, kvWidth,
+                    nFullGroups * group32, filled, kvWidth);
+                NN_CUDA_CHECK(cudaGetLastError());
+            }
+            setKvKSealedThrough(kBufferIndex, slot, nFullGroups * group32);
+        }
+        const NnUint blockCols = kvWidth / group32;
+        if (filled != 0u && blockCols != 0u) {
+            dim3 vGrid(blockCols, filled, 1u);
+            if (dstType == F_Q4_KV) {
+                quantizeVRowBlocksKernel<4><<<vGrid, 32u, 0, stream>>>(
+                    (const float *)oldV->data(), kvWidth,
+                    (NnByte *)newV->data(), (NnUint)getBytes(dstType, kvWidth), blockCols);
+            } else {
+                quantizeVRowBlocksKernel<2><<<vGrid, 32u, 0, stream>>>(
+                    (const float *)oldV->data(), kvWidth,
+                    (NnByte *)newV->data(), (NnUint)getBytes(dstType, kvWidth), blockCols);
+            }
+            NN_CUDA_CHECK(cudaGetLastError());
+        }
+    }
+
+    // All conversion work is stream-ordered; sync before the old buffers are
+    // freed so no pending kernel can still read them.
+    synchronize();
+    data.buffers[kBufferIndex] = std::move(newK);
+    data.buffers[vBufferIndex] = std::move(newV);
+    nodeConfig->buffers[kBufferIndex].size = newKSize;
+    nodeConfig->buffers[vBufferIndex].size = newVSize;
+    planEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return true;
 }
 
 // --- Single-device pipe residency -----------------------------------------
@@ -3064,6 +3779,148 @@ void NnCudaDeviceSegment::executeOp(NnUint opIndex, NnUint batchSize) {
             NnMultiHeadAttOpConfig config = *configPtr;
             config.qStride = config.qStride == 0u ? config.qSliceD0 : config.qStride;
             config.kvStride = config.kvStride == 0u ? config.kvDim0 : config.kvStride;
+            const NnSize3D &keySizeQ = nodeConfig->buffers[config.keyCacheBufferIndex].size;
+            if (isKvQuantFloatType(keySizeQ.floatType)) {
+                // Quantized KV path (F_Q4_KV / F_Q2_KV): scores are computed
+                // straight from the sealed SoA K groups plus the FP32 residual
+                // tail, and the value pass dequantizes V rows block by block.
+                // No full [seqLen, kvDim] FP32 cache copy is materialized.
+                const NnFloatType kvQuantType = keySizeQ.floatType;
+                const NnSize3D &valueSizeQ = nodeConfig->buffers[config.valueCacheBufferIndex].size;
+                const NnSize3D &querySizeQ = nodeConfig->buffers[config.queryBufferIndex].size;
+                const NnSize3D &attSizeQ = nodeConfig->buffers[config.attBufferIndex].size;
+                if (valueSizeQ.floatType != kvQuantType) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT requires matching K/V cache quantization types");
+                }
+                if (out.layout.logicalSize.floatType != F_32 || querySizeQ.floatType != F_32 || attSizeQ.floatType != F_32) {
+                    throw std::runtime_error(unsupportedOpMessage(opIndex));
+                }
+                if (config.nHeads == 0u || config.nHeads0 == 0u || config.nKvHeads == 0u ||
+                    config.headDim == 0u || config.seqLen == 0u) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT invalid zero dimension");
+                }
+                if ((config.nHeads % config.nKvHeads) != 0u) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT requires nHeads divisible by nKvHeads for GQA");
+                }
+                if ((config.qStart % config.headDim) != 0u ||
+                    (config.kvStart % config.headDim) != 0u ||
+                    (config.qSliceD0 % config.headDim) != 0u ||
+                    (config.kvDim0 % config.headDim) != 0u) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT requires q/kv ranges aligned to headDim");
+                }
+                if (config.nHeads0 * config.headDim != config.qSliceD0 ||
+                    out.layout.logicalSize.x < config.qSliceD0 ||
+                    config.qStart + config.qSliceD0 > config.qStride ||
+                    config.kvStart + config.kvDim0 > config.kvStride) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT shape/stride mismatch");
+                }
+                const NnUint kvWidth = (config.kvStride != 0u) ? config.kvStride : config.kvDim0;
+                if ((kvWidth % KV_QUANT_GROUP_SIZE) != 0u ||
+                    (config.kvStart % KV_QUANT_GROUP_SIZE) != 0u) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT quantized KV requires 32-aligned channel ranges");
+                }
+                const NnUint qHeadStart = config.qStart / config.headDim;
+                const NnUint kvHeadStart = config.kvStart / config.headDim;
+                const NnUint kvHeads0 = config.kvDim0 / config.headDim;
+                if (qHeadStart + config.nHeads0 > config.nHeads ||
+                    kvHeadStart + kvHeads0 > config.nKvHeads) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT local head range exceeds global head count");
+                }
+                const NnUint kvMul = config.nHeads / config.nKvHeads;
+                const NnUint firstGlobalKvHead = qHeadStart / kvMul;
+                const NnUint lastGlobalKvHead = (qHeadStart + config.nHeads0 - 1u) / kvMul;
+                if (firstGlobalKvHead < kvHeadStart || lastGlobalKvHead >= kvHeadStart + kvHeads0) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT q-head range is not covered by local KV range");
+                }
+                const NnUint kPerSlotBytes = (NnUint)keySizeQ.x;
+                const NnUint kvSlotCount = (keySizeQ.y != 0u) ? keySizeQ.y : 1u;
+                if (valueSizeQ.x != kvWidth ||
+                    (NnSize)valueSizeQ.y != (NnSize)kvSlotCount * (NnSize)config.seqLen ||
+                    (NnSize)valueSizeQ.y < (NnSize)config.seqLen) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT quantized V cache shape mismatch");
+                }
+                const NnUint nGroups = (config.seqLen + KV_QUANT_GROUP_SIZE - 1u) / KV_QUANT_GROUP_SIZE;
+                const NnSize groupBytes = (kvQuantType == F_Q4_KV)
+                    ? (NnSize)kvWidth * NN_CUDA_KV_Q4_GROUP_BYTES
+                    : (NnSize)kvWidth * NN_CUDA_KV_Q2_GROUP_BYTES;
+                const NnSize residualBytes = (NnSize)KV_QUANT_GROUP_SIZE * (NnSize)kvWidth * sizeof(float);
+                if ((NnSize)kPerSlotBytes != NN_CUDA_KV_K_META_BYTES + (NnSize)nGroups * groupBytes + residualBytes) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT quantized K cache layout mismatch");
+                }
+                if ((NnSize)attSizeQ.length < (NnSize)netConfig->nBatches * config.nHeads0 * config.seqLen) {
+                    throw std::runtime_error("CUDA MULTIHEAD_ATT backing buffer shape mismatch");
+                }
+                const NnUint vRowsPerSlot = (NnUint)((NnSize)valueSizeQ.y / (NnSize)kvSlotCount);
+                const NnUint vRowBytes = (NnUint)getBytes(kvQuantType, kvWidth);
+                NnCudaBuffer *positionPipe = device->data.resolvePipe(config.positionPipeIndex);
+                NnCudaBuffer *slotPipe = device->data.resolvePipe(config.slotPipeIndex);
+                NnCudaBuffer *queryBuffer = device->data.resolveBuffer(config.queryBufferIndex);
+                NnCudaBuffer *keyCacheBuffer = device->data.resolveBuffer(config.keyCacheBufferIndex);
+                NnCudaBuffer *valueCacheBuffer = device->data.resolveBuffer(config.valueCacheBufferIndex);
+                NnCudaBuffer *attBuffer = device->data.resolveBuffer(config.attBufferIndex);
+                dim3 grid(config.nHeads0, batchSize, 1u);
+                if (batchSize != 0u) {
+                    if (kvQuantType == F_Q4_KV) {
+                        multiheadAttScoreKvKernel<4><<<grid, attentionBlock, 0, stream>>>(
+                            (const float *)positionPipe->data(),
+                            (const float *)slotPipe->data(),
+                            (const float *)queryBuffer->data(),
+                            (NnByte *)keyCacheBuffer->data(),
+                            (float *)attBuffer->data(),
+                            config,
+                            kvWidth, kPerSlotBytes, nGroups, (NnUint)groupBytes,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                        multiheadAttSoftmaxSerialF32Kernel<<<grid, softmaxBlock, 0, stream>>>(
+                            (const float *)positionPipe->data(),
+                            (float *)attBuffer->data(),
+                            config,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                        multiheadAttValueKvKernel<4><<<grid, attentionBlock, 0, stream>>>(
+                            (NnByte *)out.buffer->data(), out.layout,
+                            (const float *)positionPipe->data(),
+                            (const float *)slotPipe->data(),
+                            (NnByte *)valueCacheBuffer->data(),
+                            (const float *)attBuffer->data(),
+                            config,
+                            kvWidth, vRowsPerSlot, vRowBytes,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                    } else {
+                        multiheadAttScoreKvKernel<2><<<grid, attentionBlock, 0, stream>>>(
+                            (const float *)positionPipe->data(),
+                            (const float *)slotPipe->data(),
+                            (const float *)queryBuffer->data(),
+                            (NnByte *)keyCacheBuffer->data(),
+                            (float *)attBuffer->data(),
+                            config,
+                            kvWidth, kPerSlotBytes, nGroups, (NnUint)groupBytes,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                        multiheadAttSoftmaxSerialF32Kernel<<<grid, softmaxBlock, 0, stream>>>(
+                            (const float *)positionPipe->data(),
+                            (float *)attBuffer->data(),
+                            config,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                        multiheadAttValueKvKernel<2><<<grid, attentionBlock, 0, stream>>>(
+                            (NnByte *)out.buffer->data(), out.layout,
+                            (const float *)positionPipe->data(),
+                            (const float *)slotPipe->data(),
+                            (NnByte *)valueCacheBuffer->data(),
+                            (const float *)attBuffer->data(),
+                            config,
+                            kvWidth, vRowsPerSlot, vRowBytes,
+                            batchSize);
+                        NN_CUDA_CHECK(cudaGetLastError());
+                    }
+                }
+                return;
+            }
+            if (out.layout.logicalSize.floatType != F_32) {
+                throw std::runtime_error(unsupportedOpMessage(opIndex));
+            }
             if (config.nHeads == 0u || config.nHeads0 == 0u || config.nKvHeads == 0u ||
                 config.headDim == 0u || config.seqLen == 0u) {
                 throw std::runtime_error("CUDA MULTIHEAD_ATT invalid zero dimension");
@@ -3317,21 +4174,139 @@ void NnCudaDeviceSegment::executeOp(NnUint opIndex, NnUint batchSize) {
         case OP_SHIFT: {
             const NnShiftOpCodeConfig *config = (const NnShiftOpCodeConfig *)op.config;
             if (config == nullptr) throw std::runtime_error("CUDA SHIFT missing config");
-            if (in.layout.logicalSize.floatType != F_32 || out.layout.logicalSize.floatType != F_32) {
+            const NnFloatType shiftInType = in.layout.logicalSize.floatType;
+            const NnFloatType shiftOutType = out.layout.logicalSize.floatType;
+            if (shiftInType != F_32 || (shiftOutType != F_32 && !isKvQuantFloatType(shiftOutType))) {
                 throw std::runtime_error(unsupportedOpMessage(opIndex));
             }
             NnCudaBuffer *indexPipe = device->data.resolvePipe(config->indexPipeIndex);
             NnCudaBuffer *slotPipe = device->data.resolvePipe(config->slotPipeIndex);
-            const NnSize total = (NnSize)batchSize * in.layout.logicalSize.x;
-            if (total != 0u) {
-                shiftF32Kernel<<<cudaBlocks(total, elementwiseBlock), elementwiseBlock, 0, stream>>>(
-                    (const NnByte *)in.buffer->data(), in.layout,
-                    (NnByte *)out.buffer->data(), out.layout,
-                    (const float *)indexPipe->data(),
-                    (const float *)slotPipe->data(),
-                    *config,
-                    batchSize);
+            if (shiftOutType == F_32) {
+                const NnSize total = (NnSize)batchSize * in.layout.logicalSize.x;
+                if (total != 0u) {
+                    shiftF32Kernel<<<cudaBlocks(total, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        (const NnByte *)in.buffer->data(), in.layout,
+                        (NnByte *)out.buffer->data(), out.layout,
+                        (const float *)indexPipe->data(),
+                        (const float *)slotPipe->data(),
+                        *config,
+                        batchSize);
+                    NN_CUDA_CHECK(cudaGetLastError());
+                }
+                return;
+            }
+            // Quantized KV path (F_Q4_KV / F_Q2_KV): the F_32 input row is
+            // quantized into the K (per-channel sealed groups + FP32 residual)
+            // or V (per-token 32-channel blocks) cache layout.
+            const NnUint nCols = in.layout.logicalSize.x;
+            const NnUint kvWidth = (config->dstRowStride == 0u) ? nCols : config->dstRowStride;
+            const NnUint colStart = (config->dstRowStride == 0u) ? 0u : config->dstColStart;
+            if (kvWidth == 0u || (kvWidth % KV_QUANT_GROUP_SIZE) != 0u ||
+                (nCols % KV_QUANT_GROUP_SIZE) != 0u || (colStart % KV_QUANT_GROUP_SIZE) != 0u ||
+                colStart + nCols > kvWidth) {
+                throw std::runtime_error("CUDA SHIFT quantized KV requires 32-aligned channel slices");
+            }
+            const bool asV = (config->kvRole == KV_ROLE_V) ||
+                (config->kvRole == KV_ROLE_NONE && (NnSize)out.layout.logicalSize.x == (NnSize)kvWidth);
+            if (asV) {
+                const NnUint rowBytes = (NnUint)getBytes(shiftOutType, kvWidth);
+                const NnUint blockCols = nCols / KV_QUANT_GROUP_SIZE;
+                if (batchSize != 0u && blockCols != 0u) {
+                    dim3 vGrid(blockCols, batchSize, 1u);
+                    if (shiftOutType == F_Q4_KV) {
+                        shiftQuantVKvKernel<4><<<vGrid, 32u, 0, stream>>>(
+                            (const NnByte *)in.buffer->data(), in.layout,
+                            (NnByte *)out.buffer->data(),
+                            (const float *)indexPipe->data(),
+                            (const float *)slotPipe->data(),
+                            config->kvSlotStride, kvWidth, colStart, rowBytes, batchSize);
+                    } else {
+                        shiftQuantVKvKernel<2><<<vGrid, 32u, 0, stream>>>(
+                            (const NnByte *)in.buffer->data(), in.layout,
+                            (NnByte *)out.buffer->data(),
+                            (const float *)indexPipe->data(),
+                            (const float *)slotPipe->data(),
+                            config->kvSlotStride, kvWidth, colStart, rowBytes, batchSize);
+                    }
+                    NN_CUDA_CHECK(cudaGetLastError());
+                }
+                return;
+            }
+            // K path: per-slot [meta 64B][sealed SoA groups][FP32 residual].
+            const NnSize perSlotBytes = (config->kvSlotStride != 0u)
+                ? (NnSize)config->kvSlotStride
+                : (NnSize)out.layout.logicalSize.x;
+            const NnSize metaBytes = NN_CUDA_KV_K_META_BYTES;
+            const NnSize groupBytes = (shiftOutType == F_Q4_KV)
+                ? (NnSize)kvWidth * NN_CUDA_KV_Q4_GROUP_BYTES
+                : (NnSize)kvWidth * NN_CUDA_KV_Q2_GROUP_BYTES;
+            const NnSize residualBytes = (NnSize)KV_QUANT_GROUP_SIZE * (NnSize)kvWidth * sizeof(float);
+            if (perSlotBytes <= metaBytes + residualBytes) {
+                throw std::runtime_error("CUDA SHIFT quantized K cache layout too small");
+            }
+            const NnUint nGroups = (NnUint)((perSlotBytes - metaBytes - residualBytes) / groupBytes);
+            if ((NnSize)nGroups * groupBytes + metaBytes + residualBytes != perSlotBytes) {
+                throw std::runtime_error("CUDA SHIFT quantized K cache layout mismatch");
+            }
+            // The seal cursor lives in device meta[0]; the host mirror in
+            // NnCudaDevice tracks the same value without a per-forward D2H.
+            // The per-batch positions/slots are read from the host pipe copies
+            // (POS/SLOT are host-produced inputs), so no D2H is needed here.
+            NnNetExecution *exec = netExecution;
+            const float *posHost = (exec != nullptr && config->indexPipeIndex < exec->nPipes && exec->pipes != nullptr)
+                ? (const float *)exec->pipes[config->indexPipeIndex] : nullptr;
+            const float *slotHost = (exec != nullptr && config->slotPipeIndex < exec->nPipes && exec->pipes != nullptr)
+                ? (const float *)exec->pipes[config->slotPipeIndex] : nullptr;
+            if (posHost == nullptr) {
+                throw std::runtime_error("CUDA SHIFT quantized K path requires a host-readable position pipe");
+            }
+            if (config->kvSlotStride != 0u && slotHost == nullptr) {
+                throw std::runtime_error("CUDA SHIFT quantized K path requires a host-readable slot pipe");
+            }
+            const NnUint kBufferIndex = op.output.pointerIndex;
+            NnByte *kBase = (NnByte *)out.buffer->data();
+            for (NnUint b = 0u; b < batchSize; b++) {
+                const NnUint posB = (NnUint)posHost[b];
+                const NnUint slotB = (config->kvSlotStride != 0u) ? (NnUint)slotHost[b] : 0u;
+                NnByte *slotBase = kBase + (NnSize)slotB * perSlotBytes;
+                const NnUint g = posB / KV_QUANT_GROUP_SIZE;
+                if (posB >= (NnUint)nGroups * KV_QUANT_GROUP_SIZE) {
+                    throw std::runtime_error("CUDA SHIFT quantized K position exceeds cache groups");
+                }
+                float *residual = (float *)(slotBase + metaBytes + (NnSize)nGroups * groupBytes);
+                NnUint sealed = device->readKvKSealedThrough(kBufferIndex, slotB, (NnUint)perSlotBytes);
+                if (posB < sealed) {
+                    // Rollback / replay: restore the FP32 residual of the group
+                    // that owns pos and rewind the seal cursor.
+                    if (shiftOutType == F_Q4_KV) {
+                        unsealKGroupCudaKernel<4><<<cudaBlocks(nCols, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                            slotBase, kvWidth, colStart, nCols, g, (NnUint)groupBytes, residual);
+                    } else {
+                        unsealKGroupCudaKernel<2><<<cudaBlocks(nCols, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                            slotBase, kvWidth, colStart, nCols, g, (NnUint)groupBytes, residual);
+                    }
+                    NN_CUDA_CHECK(cudaGetLastError());
+                    sealed = g * KV_QUANT_GROUP_SIZE;
+                    device->setKvKSealedThrough(kBufferIndex, slotB, sealed);
+                }
+                shiftCopyKResidualKernel<<<cudaBlocks(nCols, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                    (const NnByte *)in.buffer->data(), in.layout, b,
+                    residual, kvWidth, colStart, nCols, posB % KV_QUANT_GROUP_SIZE);
                 NN_CUDA_CHECK(cudaGetLastError());
+                if ((posB % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+                    if (shiftOutType == F_Q4_KV) {
+                        sealKGroupCudaKernel<4><<<cudaBlocks(nCols, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                            residual, kvWidth, slotBase, kvWidth, colStart, nCols, g,
+                            (NnUint)groupBytes, (unsigned int *)slotBase, (g + 1u) * KV_QUANT_GROUP_SIZE);
+                    } else {
+                        sealKGroupCudaKernel<2><<<cudaBlocks(nCols, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                            residual, kvWidth, slotBase, kvWidth, colStart, nCols, g,
+                            (NnUint)groupBytes, (unsigned int *)slotBase, (g + 1u) * KV_QUANT_GROUP_SIZE);
+                    }
+                    NN_CUDA_CHECK(cudaGetLastError());
+                    sealed = (g + 1u) * KV_QUANT_GROUP_SIZE;
+                    device->setKvKSealedThrough(kBufferIndex, slotB, sealed);
+                }
             }
             return;
         }
@@ -3717,6 +4692,19 @@ void NnCudaDeviceSegment::refreshPointers() {
             outputSize = size3D(outputSize.floatType, outputSize.z, outputSize.y, inputSize.x);
         }
 
+        // Mixed-precision KV cache: quantized K shifts encode the per-slot
+        // byte stride in kvSlotStride; re-derive it after buffer conversions
+        // (e.g. a shadow KV layer promoted from Q2 to Q4 or F32, or a primary
+        // cache demoted back to Q2), so the K path never uses a stale stride.
+        if (opConfig->code == OP_SHIFT && opConfig->config != nullptr &&
+            opConfig->output.source == SRC_BUFFER &&
+            isKvQuantFloatType(outputSize.floatType)) {
+            auto *shiftCfgSync = (NnShiftOpCodeConfig *)opConfig->config;
+            if (shiftCfgSync->kvRole == (NnUint)KV_ROLE_K) {
+                shiftCfgSync->kvSlotStride = (NnUint)nodeConfig->buffers[opConfig->output.pointerIndex].size.x;
+            }
+        }
+
         if (plan != nullptr && opConfig->config != nullptr) {
             if (opConfig->code == OP_MULTIHEAD_ATT) {
                 auto *cfg = (NnMultiHeadAttOpConfig *)opConfig->config;
@@ -3837,20 +4825,77 @@ bool NnCudaDeviceSegment::exportLayerKvRow(
         if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
         const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
         if (cfg == nullptr) continue;
+        const NnUint kvWidthFull = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
         auto readOne = [&](NnUint bufIdx, std::vector<float> &dstRow, const char *tag) {
             if (bufIdx >= nodeConfig->nBuffers) return;
             const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-            if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-            if (position >= bSize.y) return;
+            const NnFloatType bType = bSize.floatType;
+            const bool quantCache = isKvQuantFloatType(bType);
+            if (!quantCache && bType != F_32) return;
+            if (bSize.x == 0u || bSize.y == 0u) return;
+            if (position >= cfg->seqLen) return;
             const NnUint srcStart = partial ? rangeStart : cfg->kvStart;
             const NnUint dstStart = partial ? 0u : cfg->kvStart;
             const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
-            if (srcStart >= bSize.x || dstStart >= dstRow.size() || needLen == 0u) return;
-            const NnUint readLen = std::min(needLen, std::min(bSize.x - srcStart, (NnUint)dstRow.size() - dstStart));
+            if (dstStart >= dstRow.size() || needLen == 0u) return;
+            // Quantized K caches are per-slot byte layouts; bound channel
+            // reads by the KV row width instead of the raw buffer extent.
+            const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+            const NnUint srcAvail = (quantCache && isKCache)
+                ? (kvWidthFull - srcStart)
+                : (NnUint)bSize.x - srcStart;
+            const NnUint readLen = std::min(needLen, std::min(srcAvail, (NnUint)dstRow.size() - dstStart));
             if (readLen == 0u) return;
-            const NnSize offset = ((NnSize)position * (NnSize)bSize.x + (NnSize)srcStart) * sizeof(float);
-            device->readBuffer(bufIdx, (NnByte *)(dstRow.data() + dstStart), offset, (NnSize)readLen * sizeof(float));
+
+            if (bType == F_32) {
+                const NnSize offset = ((NnSize)position * (NnSize)bSize.x + (NnSize)srcStart) * sizeof(float);
+                device->readBuffer(bufIdx, (NnByte *)(dstRow.data() + dstStart), offset, (NnSize)readLen * sizeof(float));
+            } else if (isKCache) {
+                // K: per-slot [meta][sealed groups][FP32 residual], slot 0.
+                const NnSize perSlotBytes = (NnSize)bSize.x;
+                const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidthFull);
+                const NnSize residualBytes = kvCacheKResidualBytes(kvWidthFull);
+                if (perSlotBytes <= (NnSize)kvCacheKMetaBytes() + residualBytes) return;
+                const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                const NnUint sealed = device->readKvKSealedThrough(bufIdx, 0u, (NnUint)perSlotBytes);
+                if ((NnUint)position < sealed) {
+                    // Sealed token: read the owning group only and dequantize
+                    // the single row on the host.
+                    std::vector<NnByte> groupScratch(groupBytes);
+                    device->readBuffer(bufIdx, groupScratch.data(),
+                        (NnSize)kvCacheKMetaBytes() + (NnSize)((NnUint)position / KV_QUANT_GROUP_SIZE) * groupBytes,
+                        groupBytes);
+                    dequantizeKRowFromGroup(
+                        bType,
+                        groupScratch.data(),
+                        kvWidthFull,
+                        srcStart,
+                        readLen,
+                        (NnUint)position % KV_QUANT_GROUP_SIZE,
+                        dstRow.data() + dstStart);
+                } else {
+                    const NnSize offset = (NnSize)kvCacheKMetaBytes() + (NnSize)nGroups * groupBytes
+                        + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidthFull * sizeof(float)
+                        + (NnSize)srcStart * sizeof(float);
+                    device->readBuffer(bufIdx, (NnByte *)(dstRow.data() + dstStart), offset, (NnSize)readLen * sizeof(float));
+                }
+            } else {
+                // V: one quantized block row per token, slot 0 rows.
+                if ((srcStart % KV_QUANT_GROUP_SIZE) != 0u || (readLen % KV_QUANT_GROUP_SIZE) != 0u) {
+                    throw std::runtime_error("CUDA KV export requires 32-aligned V channel ranges");
+                }
+                const NnSize rowBytes = getBytes(bType, kvWidthFull);
+                const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                std::vector<NnByte> rowScratch((NnSize)(readLen / KV_QUANT_GROUP_SIZE) * blockBytes);
+                device->readBuffer(bufIdx, rowScratch.data(),
+                    (NnSize)position * rowBytes + (NnSize)(srcStart / KV_QUANT_GROUP_SIZE) * blockBytes,
+                    rowScratch.size());
+                if (bType == F_Q4_KV)
+                    dequantizeQ4KvVToF32((const NnBlockQ4Kv *)rowScratch.data(), dstRow.data() + dstStart, readLen, 1u, 0u);
+                else
+                    dequantizeQ2KvVToF32((const NnBlockQ2Kv *)rowScratch.data(), dstRow.data() + dstStart, readLen, 1u, 0u);
+            }
             readAny = true;
             std::printf("🧩 [kv-export-cuda] node=%u seg=%u layer=%u pos=%u %sBuf=%u srcRange=[%u,%u) dstRange=[%u,%u) partial=%u\n",
                 (unsigned)device->getNodeIndex(),
@@ -3892,21 +4937,98 @@ bool NnCudaDeviceSegment::applyTransferredKvRow(
         if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
         const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
         if (cfg == nullptr) continue;
+        const NnUint kvWidthFull = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
         auto writeOne = [&](NnUint bufIdx, const std::vector<float> &srcRow, const char *tag) {
             if (bufIdx >= nodeConfig->nBuffers) return;
             const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-            if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-            if (position >= bSize.y) return;
+            const NnFloatType bType = bSize.floatType;
+            const bool quantCache = isKvQuantFloatType(bType);
+            if (!quantCache && bType != F_32) return;
+            if (bSize.x == 0u || bSize.y == 0u) return;
+            if (position >= cfg->seqLen) return;
             const bool isPartial = rangeLen != 0u;
             const NnUint dstStart = isPartial ? rangeStart : cfg->kvStart;
             const NnUint srcStart = isPartial ? 0u : cfg->kvStart;
             const NnUint needLen = isPartial ? rangeLen : cfg->kvDim0;
-            if (srcStart >= srcRow.size() || dstStart >= bSize.x || needLen == 0u) return;
-            const NnUint writeLen = std::min(needLen, std::min((NnUint)srcRow.size() - srcStart, bSize.x - dstStart));
+            if (srcStart >= srcRow.size() || needLen == 0u) return;
+            // Quantized K caches are per-slot byte layouts; bound channel
+            // writes by the KV row width instead of the raw buffer extent.
+            const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+            const NnUint dstAvail = (quantCache && isKCache)
+                ? (kvWidthFull - dstStart)
+                : (NnUint)bSize.x - dstStart;
+            const NnUint writeLen = std::min(needLen, std::min((NnUint)srcRow.size() - srcStart, dstAvail));
             if (writeLen == 0u) return;
-            const NnSize offset = ((NnSize)position * (NnSize)bSize.x + (NnSize)dstStart) * sizeof(float);
-            device->writeBuffer(bufIdx, (const NnByte *)(srcRow.data() + srcStart), offset, (NnSize)writeLen * sizeof(float));
+
+            if (bType == F_32) {
+                const NnSize offset = ((NnSize)position * (NnSize)bSize.x + (NnSize)dstStart) * sizeof(float);
+                device->writeBuffer(bufIdx, (const NnByte *)(srcRow.data() + srcStart), offset, (NnSize)writeLen * sizeof(float));
+            } else if (isKCache) {
+                // K: unseal the owning group first on rollback, write the row
+                // into the FP32 residual window, and re-seal when the row
+                // completes the group. Slot 0.
+                const NnSize perSlotBytes = (NnSize)bSize.x;
+                const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidthFull);
+                const NnSize residualBytes = kvCacheKResidualBytes(kvWidthFull);
+                if (perSlotBytes <= (NnSize)kvCacheKMetaBytes() + residualBytes) return;
+                const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                NnCudaBuffer *kBuf = device->data.resolveBuffer(bufIdx);
+                NnByte *slotBase = (NnByte *)kBuf->data();
+                float *residual = (float *)(slotBase + (NnSize)kvCacheKMetaBytes() + (NnSize)nGroups * groupBytes);
+                const NnUint g = (NnUint)position / KV_QUANT_GROUP_SIZE;
+                if (g >= nGroups) {
+                    throw std::runtime_error("CUDA KV apply position exceeds cache groups");
+                }
+                cudaStream_t kvStream = (cudaStream_t)device->getStream();
+                const unsigned int elementwiseBlock = (unsigned int)device->getLaunchConfig().elementwiseBlockSize;
+                NnUint sealed = device->readKvKSealedThrough(bufIdx, 0u, (NnUint)perSlotBytes);
+                if ((NnUint)position < sealed) {
+                    if (bType == F_Q4_KV) {
+                        unsealKGroupCudaKernel<4><<<cudaBlocks(writeLen, elementwiseBlock), elementwiseBlock, 0, kvStream>>>(
+                            slotBase, kvWidthFull, dstStart, writeLen, g, (NnUint)groupBytes, residual);
+                    } else {
+                        unsealKGroupCudaKernel<2><<<cudaBlocks(writeLen, elementwiseBlock), elementwiseBlock, 0, kvStream>>>(
+                            slotBase, kvWidthFull, dstStart, writeLen, g, (NnUint)groupBytes, residual);
+                    }
+                    NN_CUDA_CHECK(cudaGetLastError());
+                    sealed = g * KV_QUANT_GROUP_SIZE;
+                    device->setKvKSealedThrough(bufIdx, 0u, sealed);
+                }
+                std::vector<float> rowSlice(srcRow.begin() + srcStart, srcRow.begin() + srcStart + writeLen);
+                const NnSize offset = (NnSize)kvCacheKMetaBytes() + (NnSize)nGroups * groupBytes
+                    + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidthFull * sizeof(float)
+                    + (NnSize)dstStart * sizeof(float);
+                device->writeBuffer(bufIdx, (const NnByte *)rowSlice.data(), offset, (NnSize)writeLen * sizeof(float));
+                if ((position % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+                    if (bType == F_Q4_KV) {
+                        sealKGroupCudaKernel<4><<<cudaBlocks(writeLen, elementwiseBlock), elementwiseBlock, 0, kvStream>>>(
+                            residual, kvWidthFull, slotBase, kvWidthFull, dstStart, writeLen, g,
+                            (NnUint)groupBytes, (unsigned int *)slotBase, (g + 1u) * KV_QUANT_GROUP_SIZE);
+                    } else {
+                        sealKGroupCudaKernel<2><<<cudaBlocks(writeLen, elementwiseBlock), elementwiseBlock, 0, kvStream>>>(
+                            residual, kvWidthFull, slotBase, kvWidthFull, dstStart, writeLen, g,
+                            (NnUint)groupBytes, (unsigned int *)slotBase, (g + 1u) * KV_QUANT_GROUP_SIZE);
+                    }
+                    NN_CUDA_CHECK(cudaGetLastError());
+                    device->setKvKSealedThrough(bufIdx, 0u, (g + 1u) * KV_QUANT_GROUP_SIZE);
+                }
+            } else {
+                // V: quantize the row slice on the host and write the single
+                // row's quantized blocks. Slot 0 rows.
+                if ((dstStart % KV_QUANT_GROUP_SIZE) != 0u || (writeLen % KV_QUANT_GROUP_SIZE) != 0u) {
+                    throw std::runtime_error("CUDA KV apply requires 32-aligned V channel ranges");
+                }
+                const NnSize rowBytes = getBytes(bType, kvWidthFull);
+                const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                std::vector<NnByte> rowScratch((NnSize)(writeLen / KV_QUANT_GROUP_SIZE) * blockBytes);
+                if (bType == F_Q4_KV)
+                    quantizeF32ToQ4KvV(srcRow.data() + srcStart, (NnBlockQ4Kv *)rowScratch.data(), writeLen, 1u, 0u);
+                else
+                    quantizeF32ToQ2KvV(srcRow.data() + srcStart, (NnBlockQ2Kv *)rowScratch.data(), writeLen, 1u, 0u);
+                const NnSize offset = (NnSize)position * rowBytes + (NnSize)(dstStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+                device->writeBuffer(bufIdx, rowScratch.data(), offset, rowScratch.size());
+            }
             wroteAny = true;
             if (std::getenv("EDGEVISOR_MIGRATION_VERBOSE_LOG") != nullptr && std::strcmp(std::getenv("EDGEVISOR_MIGRATION_VERBOSE_LOG"), "0") != 0) {
                 std::printf("🧩 [kv-write-cuda] node=%u seg=%u layer=%u pos=%u %sBuf=%u srcRange=[%u,%u) dstRange=[%u,%u) partial=%u\n",

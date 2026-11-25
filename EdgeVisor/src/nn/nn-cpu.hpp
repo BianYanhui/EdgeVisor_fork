@@ -90,6 +90,7 @@ public:
             }
         }
     ~NnCpuDeviceSegment() override;
+    NnDevice *getDevice() const override { return device; }
     void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) override;
     void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void setPartitionPlan(const NnUnevenPartitionPlan *plan) override;

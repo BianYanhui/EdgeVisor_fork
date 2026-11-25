@@ -12,6 +12,7 @@
 
 class NnExecutor;
 class NnNetExecution;
+class NnDevice;
 
 // Segment kind codes for per-layer compute profiling. The executor fills
 // LayerPerfState from these, and the CUDA backend uses the same codes to know
@@ -33,6 +34,10 @@ struct NnLayerPerfSegmentBinding {
 
 class NnDeviceSegment {public:
     virtual ~NnDeviceSegment() {};
+    // The device that created this segment, or nullptr for segments not owned
+    // by an NnDevice-backed backend. Lets backend-neutral executor code reach
+    // device-level hooks (e.g. convertKvBufferPair) without per-backend casts.
+    virtual NnDevice *getDevice() const { return nullptr; }
     virtual void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) = 0;
     virtual void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) = 0;
     virtual void setPartitionPlan(const NnUnevenPartitionPlan * /*plan*/) {}
