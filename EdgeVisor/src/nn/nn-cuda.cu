@@ -1576,7 +1576,9 @@ __global__ static void writeU32CudaKernel(unsigned int *dst, unsigned int v) {
     *dst = v;
 }
 
-// OP_MULTIHEAD_ATT score pass over a quantized K cache. Sealed groups are
+// OP_MULTIHEAD_ATT score pass over a quantized K cache. One thread owns one key
+// position p, exactly like multiheadAttScoreF32Kernel, so the block-wide
+// reduction (and its two barriers per output token) is gone. Sealed groups are
 // dequantized straight from their SoA image (dot(q, m + d*code)); the
 // still-unsealed tail reads the FP32 residual window directly.
 template <int BITS>
@@ -1592,8 +1594,9 @@ __global__ static void multiheadAttScoreKvKernel(
     NnUint nGroups,
     NnUint groupBytes,
     NnUint batchSize) {
+    /* The score is linear in the query slice and every p shares it, so stage it
+     * once with invHeadDimRoot already folded in. */
     __shared__ float sQuery[NN_CUDA_MHA_SHARED_QUERY_DIM];
-    __shared__ float reduce[32];
     const NnUint h = blockIdx.x;
     const NnUint y = blockIdx.y;
     if (h >= config.nHeads0 || y >= batchSize) return;
@@ -1607,64 +1610,64 @@ __global__ static void multiheadAttScoreKvKernel(
     const NnUint sealedMeta = *(const unsigned int *)slotBase;
     const NnUint sealedTokens = ((pos + 1u) / KV_QUANT_GROUP_SIZE) * KV_QUANT_GROUP_SIZE;
     const NnUint sealedCapped = sealedTokens < sealedMeta ? sealedTokens : sealedMeta;
-    const NnUint nSealedGroups = sealedCapped / KV_QUANT_GROUP_SIZE;
     const NnByte *groupsBase = slotBase + NN_CUDA_KV_K_META_BYTES;
     const float *residual = (const float *)(groupsBase + (NnSize)nGroups * (NnSize)groupBytes);
     const NnUint headDim = config.headDim;
     const bool sharedQuery = headDim <= NN_CUDA_MHA_SHARED_QUERY_DIM;
+    const float invHeadDimRoot = rsqrtf((float)headDim);
     if (sharedQuery) {
         for (NnUint i = threadIdx.x; i < headDim; i += blockDim.x) {
-            sQuery[i] = query[qOffset + i];
+            sQuery[i] = query[qOffset + i] * invHeadDimRoot;
         }
         __syncthreads();
     }
-    const float invHeadDimRoot = rsqrtf((float)headDim);
-    float acc[KV_QUANT_GROUP_SIZE];
-    for (NnUint g = 0; g < nSealedGroups; g++) {
-        const NnByte *groupPtr = groupsBase + (NnSize)g * (NnSize)groupBytes;
-        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) acc[t] = 0.0f;
-        for (NnUint c = threadIdx.x; c < headDim; c += blockDim.x) {
-            const NnUint channel = kvOffset + c;
-            const float dVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[channel]);
-            const float mVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[kvWidth + channel]);
-            const float qv = sharedQuery ? sQuery[c] : query[qOffset + c];
+    const NnUint tokenInGroupShift = 5u; // log2(KV_QUANT_GROUP_SIZE)
+    const NnUint tokenInGroupMask = KV_QUANT_GROUP_SIZE - 1u;
+    const NnUint tokensPerWordShift = BITS == 4 ? 3u : 4u;
+    const NnUint codeInWordMask = BITS == 4 ? 7u : 15u;
+    const unsigned int codeMask = BITS == 4 ? 0xFu : 0x3u;
+    for (NnUint p = threadIdx.x; p <= pos; p += blockDim.x) {
+        float score = 0.0f;
+        if (p < sealedCapped) {
+            /* Lanes of a warp sit in the same 32-token group, so groupPtr, the
+             * d/m slab and the code word are the same addresses for all of
+             * them: one L1 line feeds 32 lanes while each lane shifts out its
+             * own bit field. */
+            const NnUint tInGroup = p & tokenInGroupMask;
+            const NnUint w = tInGroup >> tokensPerWordShift;
+            const NnUint bitShift = (tInGroup & codeInWordMask) * (NnUint)BITS;
+            const NnByte *groupPtr = groupsBase + (NnSize)(p >> tokenInGroupShift) * (NnSize)groupBytes;
             const unsigned int *words = (const unsigned int *)(groupPtr + (NnSize)kvWidth * 4u);
-            if (BITS == 4) {
-                #pragma unroll
-                for (NnUint w = 0; w < 4u; w++) {
-                    const unsigned int word = words[(NnSize)w * kvWidth + channel];
-                    const NnUint t0 = w * 8u;
-                    #pragma unroll
-                    for (NnUint b = 0; b < 8u; b++)
-                        acc[t0 + b] += qv * (mVal + (float)((word >> (b * 4u)) & 0xFu) * dVal);
-                }
-            } else {
-                #pragma unroll
-                for (NnUint w = 0; w < 2u; w++) {
-                    const unsigned int word = words[(NnSize)w * kvWidth + channel];
-                    const NnUint t0 = w * 16u;
-                    #pragma unroll
-                    for (NnUint b = 0; b < 16u; b++)
-                        acc[t0 + b] += qv * (mVal + (float)((word >> (b * 2u)) & 0x3u) * dVal);
-                }
+            #pragma unroll 4
+            for (NnUint c = 0u; c < headDim; ++c) {
+                const NnUint channel = kvOffset + c;
+                const float qv = sharedQuery ? sQuery[c] : query[qOffset + c] * invHeadDimRoot;
+                const float dVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[channel]);
+                const float mVal = cudaHalfBitsToFloat(((const unsigned short *)groupPtr)[kvWidth + channel]);
+                const unsigned int code = (words[(NnSize)w * kvWidth + channel] >> bitShift) & codeMask;
+                score += qv * (mVal + (float)code * dVal);
+            }
+        } else {
+            const float *row = residual + (NnSize)(p & tokenInGroupMask) * (NnSize)kvWidth + kvOffset;
+            #pragma unroll 4
+            for (NnUint c = 0u; c < headDim; ++c) {
+                const float qv = sharedQuery ? sQuery[c] : query[qOffset + c] * invHeadDimRoot;
+                score += qv * row[c];
             }
         }
-        for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) {
-            att[attOffset + g * KV_QUANT_GROUP_SIZE + t] = cudaBlockReduceSum(acc[t], reduce) * invHeadDimRoot;
-        }
-    }
-    for (NnUint t = sealedCapped; t <= pos; t++) {
-        float part = 0.0f;
-        for (NnUint c = threadIdx.x; c < headDim; c += blockDim.x) {
-            const float qv = sharedQuery ? sQuery[c] : query[qOffset + c];
-            part += qv * residual[(NnSize)(t % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + kvOffset + c];
-        }
-        att[attOffset + t] = cudaBlockReduceSum(part, reduce) * invHeadDimRoot;
+        att[attOffset + p] = score;
     }
 }
 
-// OP_MULTIHEAD_ATT value pass over a quantized V cache: every channel thread
-// dequantizes the V row blocks on the fly while accumulating.
+/* Normalized attention tile staged in shared memory by the quantized value
+ * pass. 128 matches the attention block the launcher picks (128 or 256), so the
+ * staging copy stays coalesced. */
+#define NN_CUDA_MHA_ATT_TILE 128u
+
+// OP_MULTIHEAD_ATT value pass over a quantized V cache. Every channel thread
+// walks the token axis and dequantizes the V row blocks on the fly: one 32-bit
+// load for the (d, m) pair plus one 32-bit load for the word holding its code,
+// while the weight comes from shared memory instead of a per-token global read.
 template <int BITS>
 __global__ static void multiheadAttValueKvKernel(
     NnByte *outputBase,
@@ -1678,6 +1681,7 @@ __global__ static void multiheadAttValueKvKernel(
     NnUint vRowsPerSlot,
     NnUint vRowBytes,
     NnUint batchSize) {
+    __shared__ float sAtt[NN_CUDA_MHA_ATT_TILE];
     const NnUint h = blockIdx.x;
     const NnUint y = blockIdx.y;
     if (h >= config.nHeads0 || y >= batchSize) return;
@@ -1691,17 +1695,46 @@ __global__ static void multiheadAttValueKvKernel(
     (void)kvWidth;
     float *out = (float *)cudaRowBase(outputBase, output, 0u, y) + h * config.headDim;
     const NnByte *vSlotBase = valueCacheBase + (NnSize)slotId * (NnSize)vRowsPerSlot * (NnSize)vRowBytes;
+    const NnUint headDim = config.headDim;
     const NnUint blockBytes = BITS == 4 ? NN_CUDA_KV_Q4_GROUP_BYTES : NN_CUDA_KV_Q2_GROUP_BYTES;
-    for (NnUint c = threadIdx.x; c < config.headDim; c += blockDim.x) {
-        const NnUint ch = kvOffset + c;
-        const NnUint bIdx = ch / KV_QUANT_GROUP_SIZE;
-        const NnUint elem = ch % KV_QUANT_GROUP_SIZE;
+    const NnUint tokensPerWordShift = BITS == 4 ? 3u : 4u;
+    const NnUint codeInWordMask = BITS == 4 ? 7u : 15u;
+    const unsigned int codeMask = BITS == 4 ? 0xFu : 0x3u;
+    const NnUint total = pos + 1u;
+    /* cBase steps by the block width and headDim is block-uniform, so every
+     * thread runs the tile loop the same number of times and all of them clear
+     * both barriers together. */
+    for (NnUint cBase = 0u; cBase < headDim; cBase += blockDim.x) {
+        const NnUint c = cBase + threadIdx.x;
+        const bool active = c < headDim;
+        const NnUint channel = kvOffset + c;
+        const NnUint bIdx = channel / KV_QUANT_GROUP_SIZE;
+        const NnUint elem = channel % KV_QUANT_GROUP_SIZE;
+        const NnUint wordSel = elem >> tokensPerWordShift;
+        const NnUint bitShift = (elem & codeInWordMask) * (NnUint)BITS;
         float acc2 = 0.0f;
-        for (NnUint p = 0u; p <= pos; ++p) {
-            const NnByte *blockPtr = vSlotBase + (NnSize)p * (NnSize)vRowBytes + (NnSize)bIdx * blockBytes;
-            acc2 += att[attOffset + p] * cudaKvVBlockDequantElem<BITS>(blockPtr, elem);
+        for (NnUint p0 = 0u; p0 < total; p0 += NN_CUDA_MHA_ATT_TILE) {
+            const NnUint remaining = total - p0;
+            const NnUint tile = remaining < NN_CUDA_MHA_ATT_TILE ? remaining : NN_CUDA_MHA_ATT_TILE;
+            for (NnUint i = threadIdx.x; i < tile; i += blockDim.x) {
+                sAtt[i] = att[attOffset + p0 + i];
+            }
+            __syncthreads();
+            if (active) {
+                const NnByte *rowPtr = vSlotBase + (NnSize)p0 * (NnSize)vRowBytes + (NnSize)bIdx * blockBytes;
+                for (NnUint t = 0u; t < tile; ++t) {
+                    const NnByte *blockPtr = rowPtr + (NnSize)t * (NnSize)vRowBytes;
+                    const unsigned int dm = *(const unsigned int *)blockPtr;
+                    const unsigned int word = *(const unsigned int *)(blockPtr + 4u + (NnSize)wordSel * 4u);
+                    const float dVal = cudaHalfBitsToFloat((unsigned short)(dm & 0xFFFFu));
+                    const float mVal = cudaHalfBitsToFloat((unsigned short)(dm >> 16u));
+                    const unsigned int code = (word >> bitShift) & codeMask;
+                    acc2 += sAtt[t] * (mVal + (float)code * dVal);
+                }
+            }
+            __syncthreads();
         }
-        out[c] = acc2;
+        if (active) out[c] = acc2;
     }
 }
 
