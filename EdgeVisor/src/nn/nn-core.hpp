@@ -371,10 +371,16 @@ enum NnOpQuantType {
     Q80_Q80_F32,
     Q80_Q40_F32,
     Q80_F32_F32,
+    // KIVI-style KV cache quantization: F32_F32_QxKV stores a quantized KV
+    // value, F32_QxKV_F32 reads one back (no real weight in either case).
+    F32_F32_Q4KV,
+    F32_F32_Q2KV,
+    F32_Q4KV_F32,
+    F32_Q2KV_F32,
 };
 
 static const NnUint N_OP_CODES = OP_COUNT;
-#define N_OP_QUANTS (Q80_F32_F32 + 1)
+#define N_OP_QUANTS (F32_Q2KV_F32 + 1)
 
 enum NnPointerSource {
     SRC_PIPE,
@@ -660,6 +666,13 @@ typedef struct {
     // empty
 } NnRepeatZOpCodeConfig;
 
+// KIVI-style KV role attached to SHIFT ops that move KV cache rows.
+enum NnShiftKvRole {
+    KV_ROLE_NONE = 0,
+    KV_ROLE_K = 1,
+    KV_ROLE_V = 2,
+};
+
 typedef struct {
     NnUint indexPipeIndex;
     // Optional: strided destination view for KV cache and similar buffers.
@@ -676,6 +689,10 @@ typedef struct {
     // When kvSlotStride!=0, effective row = slotId * kvSlotStride + index * rowStride.
     NnUint slotPipeIndex;
     NnUint kvSlotStride;
+    // KIVI-style KV role of this shift: 0 = none, 1 = K cache, 2 = V cache.
+    // Trailing field, so legacy positional aggregate initializers (which omit
+    // it) keep zero-initializing it to KV_ROLE_NONE.
+    NnUint kvRole;
 } NnShiftOpCodeConfig;
 
 typedef struct {
@@ -730,6 +747,17 @@ NnSize3D size0();
 NnSize3D size1D(NnFloatType floatType, NnUint x);
 NnSize3D size2D(NnFloatType floatType, NnUint y, NnUint x);
 NnSize3D size3D(NnFloatType floatType, NnUint z, NnUint y, NnUint x);
+
+// KV cache sizing helpers.
+// For F_32 both are exactly size2D(F_32, seqLen * kvSlotCount, kvWidth).
+// For F_Q4_KV / F_Q2_KV, sizeKvCacheK returns a per-slot layout of
+// [meta 64B][quantized 32-token groups][32-token FP32 residual], where
+// nBytesXY = per-slot bytes and nBytes = kvSlotCount * per-slot bytes;
+// sizeKvCacheV is plain blocked quantization of the full (seqLen * kvSlotCount)
+// x kvWidth matrix.
+NnSize3D sizeKvCacheK(NnFloatType kvType, NnUint kvSlotCount, NnUint seqLen, NnUint kvWidth);
+NnSize3D sizeKvCacheV(NnFloatType kvType, NnUint kvSlotCount, NnUint seqLen, NnUint kvWidth);
+bool isKvQuantFloatType(NnFloatType floatType);
 NnPointerConfig pointerBatchConfig(NnPointerSource source, NnUint index);
 NnPointerConfig pointerBatchedSliceConfig(NnPointerSource source, NnUint index);
 NnPointerConfig pointerBatchedSliceConfigTagged(NnPointerSource source, NnUint index, NnSliceTag sliceTag);
