@@ -32,6 +32,42 @@ struct NnLayerPerfSegmentBinding {
     NnByte kind;
 };
 
+// Exact KV op timing, collected only when EDGEVISOR_KV_OP_TIMING=1. A normal
+// run never touches this struct and no backend synchronizes a stream to fill
+// it, so the timing mode cannot perturb TPOT/ITL measurements.
+struct NnKvOpTiming {
+    // OP_SHIFT time split by which copy of the cache it wrote: the primary
+    // (executing) one or the redundant/shadow one.
+    std::atomic<unsigned long long> shiftPrimaryUs{0};
+    std::atomic<unsigned long long> shiftShadowUs{0};
+    // Dequantize + attention: every OP_MULTIHEAD_ATT, primary or shadow.
+    std::atomic<unsigned long long> attUs{0};
+    // Time of the redundant / shadow segments themselves (the work a plain PP
+    // run would not do at all), including the shift and attention above.
+    std::atomic<unsigned long long> shadowComputeUs{0};
+    // Shadow KV passes that ran and the ones that reached the end of the
+    // queued step list. attempted == 0 means shadow KV never ran, which is not
+    // the same as "ran and never finished".
+    std::atomic<unsigned long long> shadowAttempted{0};
+    std::atomic<unsigned long long> shadowCompleted{0};
+
+    void noteShift(bool shadow, unsigned long long us) {
+        if (shadow) shiftShadowUs.fetch_add(us, std::memory_order_relaxed);
+        else shiftPrimaryUs.fetch_add(us, std::memory_order_relaxed);
+    }
+    void noteAtt(unsigned long long us) {
+        attUs.fetch_add(us, std::memory_order_relaxed);
+    }
+    void noteShadowCompute(unsigned long long us) {
+        shadowComputeUs.fetch_add(us, std::memory_order_relaxed);
+    }
+    double shadowReadyRate() const {
+        const unsigned long long attempted = shadowAttempted.load(std::memory_order_relaxed);
+        if (attempted == 0ull) return 0.0;
+        return (double)shadowCompleted.load(std::memory_order_relaxed) / (double)attempted;
+    }
+};
+
 class NnDeviceSegment {public:
     virtual ~NnDeviceSegment() {};
     // The device that created this segment, or nullptr for segments not owned
@@ -83,6 +119,26 @@ public:
     // executor after it has classified every segment; the device stores the
     // list and uses it to record per-segment cudaEvents.
     virtual void setLayerPerfSegments(const std::vector<NnLayerPerfSegmentBinding> & /*bindings*/) {}
+
+    // --- Exact KV op timing (EDGEVISOR_KV_OP_TIMING only) -------------------
+    // Blocks until every kernel already issued on this device's stream has
+    // finished, so an op bracketed by two calls measures GPU work and not just
+    // its launch. The default is a no-op: a host backend has nothing to wait
+    // for. The executor calls this exclusively when kvOpTimingEnabled_ is set,
+    // which keeps every normal run's asynchronous path untouched.
+    virtual void syncForTiming() {}
+
+    // True when this backend executes a whole segment inside one forward()
+    // call (CUDA does: only opIndex 0 does any work) and therefore has to time
+    // its own KV ops per op. The executor then leaves the accounting to the
+    // segment instead of bracketing individual executor steps, which would
+    // charge the entire segment to whichever op happened to be op 0.
+    virtual bool kvOpTimingPerOpInBackend() const { return false; }
+
+    // Counter block the backend records into when it times ops itself. Set
+    // once, and only when KV op timing is enabled; null means off.
+    virtual void setKvOpTimingSink(NnKvOpTiming * /*sink*/) {}
+    virtual NnKvOpTiming *kvOpTimingSink() const { return nullptr; }
 
     // Mixed-precision KV cache conversion hook. Reallocates the (K, V) buffer
     // pair to the element types/sizes described by newKSize/newVSize while
@@ -211,6 +267,9 @@ typedef struct {
     NnUint nodeIndex;
     NnExecutorSyncProfile *syncProfile;
     const NnByte *segmentSyncProfileKinds;
+    // Exact KV op timing block (EDGEVISOR_KV_OP_TIMING only). Null in a normal
+    // run, so the execute path can branch on it without any other bookkeeping.
+    NnKvOpTiming *kvOpTiming;
     // Set when one device owns every segment on this node (see NnExecutor's
     // residencyDevice); the executor threads use it to invalidate device pipes
     // after each sync step. `residencyStage` is this node's stage from the
@@ -270,6 +329,9 @@ private:
     bool bubbleShadowComplete;
     NnUint bubbleShadowCursor;
     NnUint bubbleShadowDrainUs;
+    // Whether this forward's shadow pass has already been counted as complete,
+    // so the root-wait chunk and the post-forward drain cannot both count it.
+    bool shadowCompletionCounted_;
     std::vector<NnUint> bubbleShadowStepIndices;
     // Exclusive end position whose shadow KV has been written, per layer.
     std::vector<NnUint> shadowFilledThrough_;
@@ -285,6 +347,11 @@ private:
     // (CUDA + CPU fallback ranges, tests) leave this null and keep the old
     // per-segment upload/download behaviour.
     NnDevice *residencyDevice;
+    // Exact KV op timing. Enabled only by EDGEVISOR_KV_OP_TIMING=1, read once
+    // in the constructor; when false the execute path takes no lock, no clock
+    // sample and no device sync at all.
+    bool kvOpTimingEnabled_;
+    NnKvOpTiming kvOpTiming_;
     NnBubbleShadowStats runBubbleShadowRedundantInternal(NnUint budgetUs, bool allowWhileRunning);
     NnBubbleShadowStats runBubbleShadowRedundantChunk(NnUint budgetUs, bool allowWhileRunning);
     bool isRedundantLayerActive(NnUint layerIndex) const;
@@ -368,6 +435,12 @@ public:
     // ran. Both stay zero unless a takeover promoted or demoted a layer.
     unsigned long long kvConvertUsTotal() const { return kvConvertUsTotal_; }
     NnUint kvConvertCount() const { return kvConvertCount_; }
+    // Exact KV op timing block. Null when EDGEVISOR_KV_OP_TIMING is off, which
+    // is what callers use to decide whether to print a [kv-perf] line at all.
+    const NnKvOpTiming *kvOpTiming() const { return kvOpTimingEnabled_ ? &kvOpTiming_ : nullptr; }
+    // One [kv-perf] line for this node. No-op unless the timing env var is set,
+    // so end-of-run reporting costs nothing in a normal run.
+    void logKvPerf() const;
     NnUint nodeIndex() const { return nodeConfig != nullptr ? nodeConfig->nodeIndex : 0u; }
     NnUint getTotalTime(NnExecutorStepType type);
 };

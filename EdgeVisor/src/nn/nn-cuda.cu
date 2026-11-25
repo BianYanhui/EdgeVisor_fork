@@ -29,6 +29,72 @@ static std::string cudaErrorString(cudaError_t err, const char *expr) {
     if (_err != cudaSuccess) throw std::runtime_error(cudaErrorString(_err, #expr)); \
 } while (0)
 
+// --- Exact KV op timing (EDGEVISOR_KV_OP_TIMING only) ----------------------
+//
+// The executor hands each device a counter block only when the run asked for
+// timing, so a null sink is the single "off" signal for the whole path below.
+// This segment launches all of its ops inside one forward() call, hence the
+// per-op bracket lives here rather than around the executor's step.
+static bool cudaOpTimesKv(const NnOpConfig *op) {
+    if (op == nullptr) return false;
+    if (op->code == OP_MULTIHEAD_ATT) return true;
+    if (op->code != OP_SHIFT) return false;
+    if (op->config != nullptr) {
+        const NnShiftOpCodeConfig *cfg = (const NnShiftOpCodeConfig *)op->config;
+        if (cfg->kvRole != (NnUint)KV_ROLE_NONE) return true;
+    }
+    const char *name = op->name;
+    if (name == nullptr) return false;
+    return std::strstr(name, "block_shift_k") != nullptr || std::strstr(name, "block_shift_v") != nullptr;
+}
+
+// A redundant / shadow-KV segment is the one that writes the redundant copy of
+// the cache. Detected from the op names the graph builder emits, which is the
+// same marker the executor uses for its runtime role classification.
+static bool cudaSegmentIsShadow(const NnSegmentConfig *seg) {
+    if (seg == nullptr || seg->ops == nullptr) return false;
+    for (NnUint i = 0u; i < seg->nOps; ++i) {
+        const char *name = seg->ops[i].name;
+        if (name == nullptr) continue;
+        if (std::strstr(name, "runtime_shadow_kv_") != nullptr ||
+            std::strstr(name, "runtime_redundant_") != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline unsigned long long cudaTimingNowUs() {
+    return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Brackets one KV op with a stream sync on each side and books the elapsed time
+// when it leaves scope. Inactive unless timing is on and the op is KV, so the
+// destructor is the only cost in the ordinary case.
+struct NnCudaKvOpTimingScope {
+    NnCudaDevice *device;
+    NnKvOpTiming *timing;
+    bool isShift;
+    bool isShadow;
+    unsigned long long startUs;
+    bool active;
+
+    ~NnCudaKvOpTimingScope() {
+        if (!active) return;
+        // A sync that fails here must not mask the op's own error, so the
+        // bracket swallows the throw and simply skips the sample.
+        try {
+            device->syncForTiming();
+        } catch (...) {
+            return;
+        }
+        const unsigned long long elapsedUs = cudaTimingNowUs() - startUs;
+        if (isShift) timing->noteShift(isShadow, elapsedUs);
+        else timing->noteAtt(elapsedUs);
+    }
+};
+
 static std::string cublasErrorString(cublasStatus_t status, const char *expr) {
     std::ostringstream out;
     out << expr << " failed: ";
@@ -2463,6 +2529,15 @@ void NnCudaDevice::synchronize() {
     NN_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)stream));
 }
 
+// Telemetry-only sync. cudaSetDevice() matters because the executor's thread 0
+// may not be the thread that created the device, and cudaStreamSynchronize()
+// applies to the current thread's device.
+void NnCudaDevice::syncForTiming() {
+    if (stream == nullptr) return;
+    NN_CUDA_CHECK(cudaSetDevice((int)gpuIndex));
+    NN_CUDA_CHECK(cudaStreamSynchronize((cudaStream_t)stream));
+}
+
 // --- Mixed-precision KV cache support --------------------------------------
 
 NnUint NnCudaDevice::getKvKSealedThrough(NnUint bufferIndex, NnUint slotId) const {
@@ -3417,10 +3492,28 @@ void NnCudaDeviceSegment::executeOp(NnUint opIndex, NnUint batchSize) {
         throw std::runtime_error("CUDA executeOp op index out of range: " + std::to_string(opIndex));
     }
 
+    // Exact KV op timing ([kv-perf]). The executor calls this segment's
+    // forward() once and forward() launches every op in it, so bracketing the
+    // executor's step would charge the entire segment to op 0. The account is
+    // taken per op here instead, and only when the executor installed a sink
+    // (EDGEVISOR_KV_OP_TIMING=1): with a null sink there is no clock read and
+    // no stream sync at all.
     const NnOpConfig &op = segmentConfig->ops[opIndex];
     if (!bindingsValid || opIndex >= opBindings.size()) {
         throw std::runtime_error("CUDA executeOp has no cached binding for op index: " + std::to_string(opIndex));
     }
+    NnKvOpTiming *kvTiming = device->kvOpTimingSink();
+    const bool kvTimed = kvTiming != nullptr && cudaOpTimesKv(&op);
+    const bool shadowSegment = kvTimed && cudaSegmentIsShadow(segmentConfig);
+    if (kvTimed) device->syncForTiming();
+    NnCudaKvOpTimingScope kvTimingScope{
+        device,
+        kvTiming,
+        op.code == OP_SHIFT,
+        shadowSegment,
+        kvTimed ? cudaTimingNowUs() : 0ull,
+        kvTimed};
+
     NnCudaPointerRef in;
     NnCudaPointerRef out;
     in.buffer = opBindings[opIndex].inBuf;
@@ -4587,6 +4680,13 @@ void NnCudaDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint thread
     // not PCIe traffic or a host stall.
     const bool timing = resident && device->isLayerPerfSegment(segmentIndex);
     if (timing) device->recordSegmentStart(segmentIndex);
+    // Exact KV op timing: the shadow pass is charged as a whole segment here,
+    // which is the work a plain PP run would not do at all. No sink means no
+    // clock read, and the bracket then costs one branch.
+    NnKvOpTiming *kvTiming = device->kvOpTimingSink();
+    const bool shadowSegmentTimed = kvTiming != nullptr && cudaSegmentIsShadow(segmentConfig);
+    if (shadowSegmentTimed) device->syncForTiming();
+    const unsigned long long shadowStartUs = shadowSegmentTimed ? cudaTimingNowUs() : 0ull;
     for (NnUint i = 0u; i < segmentConfig->nOps; ++i) {
         executeOp(i, batchSize);
         // OP_PLAN_APPLY mutates the plan (and bumps the device epoch) from the
@@ -4608,6 +4708,10 @@ void NnCudaDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint thread
         }
     }
     if (timing) device->recordSegmentEnd(segmentIndex);
+    if (shadowSegmentTimed) {
+        device->syncForTiming();
+        kvTiming->noteShadowCompute(cudaTimingNowUs() - shadowStartUs);
+    }
 
     if (resident) {
         // The device already holds this segment's outputs. Publish only the

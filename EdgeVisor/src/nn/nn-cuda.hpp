@@ -139,6 +139,10 @@ private:
     bool perfTimingActive;
     // Host-side mirror of the per-slot quantized-K "sealedThrough" counters.
     std::unordered_map<unsigned long long, NnUint> kvKSealedThrough;
+    // Exact KV op timing sink (EDGEVISOR_KV_OP_TIMING only). Starts null and
+    // stays null unless the executor enabled timing, which is the only way this
+    // backend ever synchronizes a stream for telemetry.
+    NnKvOpTiming *kvTimingSinkPtr = nullptr;
     void resolveTrailingPipes();
     void releaseSegmentEvents();
 public:
@@ -194,6 +198,18 @@ public:
     void writeBuffer(NnUint bufferIndex, const NnByte *data, NnSize offset, NnSize nBytes);
     void readBuffer(NnUint bufferIndex, NnByte *data, NnSize offset, NnSize nBytes);
     void synchronize();
+
+    // --- Exact KV op timing (EDGEVISOR_KV_OP_TIMING only) -------------------
+    // A stream synchronize is the only way to bracket a kernel on the host, so
+    // it is confined to this hook and the executor calls it only when the
+    // timing env var is set. Also the place cudaSetDevice() is re-asserted:
+    // the timing bracket may run on the executor's worker thread.
+    void syncForTiming() override;
+    // The segment runs all of its ops inside one forward() call, so the KV op
+    // account has to be taken per op inside executeOp().
+    bool kvOpTimingPerOpInBackend() const override { return kvTimingSinkPtr != nullptr; }
+    void setKvOpTimingSink(NnKvOpTiming *sink) override { kvTimingSinkPtr = sink; }
+    NnKvOpTiming *kvOpTimingSink() const override { return kvTimingSinkPtr; }
 
     // --- Single-device pipe residency API ---------------------------------
     void beginForward(NnNetExecution *execution) override;

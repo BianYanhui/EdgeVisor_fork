@@ -8538,30 +8538,36 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     // delivery probe: the token reached it before the hop died. Frames left
     // over from an earlier position do not count, so the probe also needs the
     // frame's own position, which only this layer can decode.
-    network->setPpDeliveryHaveHook(
-        [](void *ctx, NnUint downstreamNode, NnUint position) -> bool {
-            RootLlmInference *self = (RootLlmInference *)ctx;
-            return self != nullptr && self->ppHasQueuedFrameFor(downstreamNode, position);
-        },
-        &inference);
-    network->setPpFramePositionHook(
-        [](void *, NnUint, NnUint kind, const void *payload, NnSize payloadBytes, NnUint *position) -> bool {
-            if (position == nullptr || payload == nullptr) return false;
-            if (kind == LLM_WORKER_FRAME_SAMPLED_TOKEN && payloadBytes == sizeof(LlmSampledTokenPacket)) {
-                LlmSampledTokenPacket packet{};
-                std::memcpy(&packet, payload, sizeof(packet));
-                *position = packet.position;
-                return true;
-            }
-            if (kind == LLM_WORKER_FRAME_PROFILE && payloadBytes == sizeof(LlmPerfPacket)) {
-                LlmPerfPacket packet{};
-                std::memcpy(&packet, payload, sizeof(packet));
-                *position = packet.position;
-                return true;
-            }
-            return false;
-        },
-        nullptr);
+    //
+    // Both hooks exist for the delivery probe of a *hop*, so a single-node run
+    // (`--ratios 1@28`, plain single-machine inference) has no network object
+    // at all and must not touch it.
+    if (network != nullptr) {
+        network->setPpDeliveryHaveHook(
+            [](void *ctx, NnUint downstreamNode, NnUint position) -> bool {
+                RootLlmInference *self = (RootLlmInference *)ctx;
+                return self != nullptr && self->ppHasQueuedFrameFor(downstreamNode, position);
+            },
+            &inference);
+        network->setPpFramePositionHook(
+            [](void *, NnUint, NnUint kind, const void *payload, NnSize payloadBytes, NnUint *position) -> bool {
+                if (position == nullptr || payload == nullptr) return false;
+                if (kind == LLM_WORKER_FRAME_SAMPLED_TOKEN && payloadBytes == sizeof(LlmSampledTokenPacket)) {
+                    LlmSampledTokenPacket packet{};
+                    std::memcpy(&packet, payload, sizeof(packet));
+                    *position = packet.position;
+                    return true;
+                }
+                if (kind == LLM_WORKER_FRAME_PROFILE && payloadBytes == sizeof(LlmPerfPacket)) {
+                    LlmPerfPacket packet{};
+                    std::memcpy(&packet, payload, sizeof(packet));
+                    *position = packet.position;
+                    return true;
+                }
+                return false;
+            },
+            nullptr);
+    }
 
     refreshTerminalUi(args, planPtr.get(), header.nLayers, "pipeline set");
     handler(&context);
@@ -8569,6 +8575,8 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
 
     inference.finish();
     logKvSummary("root", 0u, executor, args->benchmark);
+    // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
+    executor.logKvPerf();
     edgevisorIoProbeFlush("root-inference");
 }
 
@@ -10069,6 +10077,8 @@ void runWorkerApp(AppCliArgs *args) {
         }
         edgevisorIoProbeFlush("worker-session");
         logKvSummary("worker", nodeConfig.nodeIndex, executor, bootBenchmarkEnabled);
+        // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
+        executor.logKvPerf();
         } catch (const std::exception &e) {
             std::printf("🚨 Worker session ended: %s\n", e.what());
             std::fflush(stdout);

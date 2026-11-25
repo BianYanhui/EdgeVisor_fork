@@ -167,6 +167,34 @@ static bool isBubbleShadowKvEnabledForExecutor() {
     return parseEnvBoolOr("EDGEVISOR_BUBBLE_SHADOW_KV", false);
 }
 
+// Exact KV op timing is opt-in: EDGEVISOR_KV_OP_TIMING=1. It is read once per
+// executor, and when it is off nothing below samples a clock or touches a
+// device stream, so TPOT/ITL measurements stay exactly as they were.
+static bool kvOpTimingEnvEnabled() {
+    return parseEnvBoolOr("EDGEVISOR_KV_OP_TIMING", false);
+}
+
+// True when this op is one of the KV cache ops the timing mode reports: an
+// OP_SHIFT that writes K/V (role set, or a block_shift_k/v by name) or an
+// attention op, which is where the KV dequantization happens.
+static bool isKvTimedOp(const NnOpConfig *op) {
+    if (op == nullptr) return false;
+    if (op->code == OP_MULTIHEAD_ATT) return true;
+    if (op->code != OP_SHIFT) return false;
+    if (op->config != nullptr) {
+        const NnShiftOpCodeConfig *cfg = (const NnShiftOpCodeConfig *)op->config;
+        if (cfg->kvRole != (NnUint)KV_ROLE_NONE) return true;
+    }
+    return nameHas(op->name, "block_shift_k") || nameHas(op->name, "block_shift_v");
+}
+
+// One clock sample, in microseconds. steady_clock is monotonic, which matters
+// because these numbers are summed over a whole session.
+static inline unsigned long long kvTimingNowUs() {
+    return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // Runs the shadow KV pass inside the PP root-wait bubble (a pure sync step with
 // no local compute) instead of draining it after forward(). On by default: the
 // bubble is dead time on the root, and the shadow pass only touches its own
@@ -679,8 +707,12 @@ NnExecutorException::NnExecutorException(const std::string message)
 
 NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *devices, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark)
     : netExecution(netExecution), nodeConfig(nodeConfig), segments(nodeConfig->nSegments), steps(), segmentKinds(), segmentRuntimeRoles(), segmentLayerIndex(), segmentHasExecOps(), segmentEnabled(nullptr), threads(nullptr)
-    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), bubbleShadowStepIndices(), shadowFilledThrough_(), kvConvertUsTotal_(0ull), kvConvertCount_(0u), segmentSyncProfileKinds()
+    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), shadowCompletionCounted_(false), bubbleShadowStepIndices(), shadowFilledThrough_(), kvConvertUsTotal_(0ull), kvConvertCount_(0u), segmentSyncProfileKinds()
     , residencyDevice(nullptr)
+    // Read once: everything downstream branches on this flag (or on the null
+    // context.kvOpTiming pointer it publishes), so an ordinary run costs one
+    // getenv in the constructor and nothing per token.
+    , kvOpTimingEnabled_(kvOpTimingEnvEnabled())
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
         throw std::invalid_argument("Shadow KV requires one executor thread");
@@ -832,6 +864,17 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     context.residencyStage = nullptr;
     context.nodeConfig = nodeConfig;
     context.executor = this;
+    // Publish the KV timing block only when the run asked for it. Null is the
+    // signal every measurement path checks for, so this single assignment is
+    // what keeps a normal run free of clock reads and device syncs.
+    context.kvOpTiming = kvOpTimingEnabled_ ? &kvOpTiming_ : nullptr;
+    // A backend that times KV ops itself needs the same block, and only gets
+    // one when timing is on.
+    if (kvOpTimingEnabled_) {
+        for (NnExecutorDevice &d : *devices) {
+            if (d.device) d.device->setKvOpTimingSink(&kvOpTiming_);
+        }
+    }
     context.currentStepIndex.store(0u);
     context.doneThreadCount.store(0u);
     context.isAlive.store(false);
@@ -976,7 +1019,50 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
     }
 
     if (step->type == STEP_EXECUTE_OP) {
-        step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+        // Exact KV op timing ([kv-perf]). Off unless EDGEVISOR_KV_OP_TIMING=1,
+        // and even then only KV work is measured. A normal run takes exactly
+        // the old path: no clock sample and no device sync.
+        NnKvOpTiming *kvTiming = (context != nullptr) ? context->kvOpTiming : nullptr;
+        NnDevice *timingDevice = (step->segment != nullptr) ? step->segment->getDevice() : nullptr;
+        if (timingDevice == nullptr && context != nullptr) timingDevice = context->residencyDevice;
+        // A backend that runs a whole segment inside one forward() call (CUDA)
+        // times its own KV ops: here only the op-0 step does any work, so
+        // bracketing the executor steps would charge the entire segment to
+        // whichever op happened to come first. That backend also books its own
+        // whole-segment shadow total, so this side stays out of it entirely.
+        const bool backendTimesOps =
+            timingDevice != nullptr && timingDevice->kvOpTimingPerOpInBackend();
+        if (kvTiming != nullptr && isThread0) {
+            const NnByte role = (context->segmentRuntimeRoles != nullptr &&
+                                 step->segmentIndex < context->nSegments)
+                ? context->segmentRuntimeRoles[step->segmentIndex] : SEG_ROLE_UNGUARDED;
+            const bool shadowSegment = (role == SEG_ROLE_REDUNDANT || role == SEG_ROLE_SHADOW_KV);
+            const bool kvOp = !backendTimesOps && isKvTimedOp(step->opConfig);
+            // With a self-timing backend the segment books its own shadow total
+            // (see NnCudaDeviceSegment::forward), so this side must not add it
+            // again: the whole-segment number comes from exactly one place.
+            const bool measureShadow = shadowSegment && !backendTimesOps;
+            if (measureShadow || kvOp) {
+                if (timingDevice != nullptr) timingDevice->syncForTiming();
+                const unsigned long long startUs = kvTimingNowUs();
+                step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+                if (timingDevice != nullptr) timingDevice->syncForTiming();
+                const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
+                // shadow_compute is the cost of the redundant/shadow work as a
+                // whole; the shift/attention counters overlap it on purpose,
+                // since they say how much of that work was KV rather than
+                // adding to it.
+                if (measureShadow) kvTiming->noteShadowCompute(elapsedUs);
+                if (kvOp) {
+                    if (step->opConfig->code == OP_SHIFT) kvTiming->noteShift(shadowSegment, elapsedUs);
+                    else kvTiming->noteAtt(elapsedUs);
+                }
+            } else {
+                step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+            }
+        } else {
+            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+        }
     } else if (step->type == STEP_SYNC_NODES) {
         NnExecutor *executor = context->executor;
         // The PP root-wait bubble is a sync-only step where this node has no
@@ -1339,6 +1425,15 @@ void NnExecutor::resetBubbleShadowStateForForward() {
     bubbleShadowComplete = bubbleShadowStepIndices.empty();
     bubbleShadowCursor = 0u;
     bubbleShadowDrainUs = 0u;
+    shadowCompletionCounted_ = false;
+    // A forward with shadow steps queued *and shadow KV turned on* is one
+    // attempt at keeping the redundant KV history current. Whether it reaches
+    // the end of the queue is counted separately, and that ratio is the ready
+    // rate [kv-perf] reports. A run that never enabled the feature has no
+    // attempts, which is not the same as "tried and failed".
+    if (!bubbleShadowComplete && kvOpTimingEnabled_ && isBubbleShadowKvEnabledForExecutor()) {
+        kvOpTiming_.shadowAttempted.fetch_add(1ull, std::memory_order_relaxed);
+    }
 }
 
 bool NnExecutor::isRedundantLayerActive(NnUint layerIndex) const {
@@ -1544,6 +1639,12 @@ NnBubbleShadowStats NnExecutor::runBubbleShadowRedundantChunk(NnUint budgetUs, b
             bubbleShadowComplete = true;
             stats.completed = 1u;
             lastBubbleShadowStats.completed = 1u;
+            // Count each finished pass once, even if several chunks race to
+            // close it (root-wait thread plus the post-forward drain).
+            if (kvOpTimingEnabled_ && !shadowCompletionCounted_) {
+                shadowCompletionCounted_ = true;
+                kvOpTiming_.shadowCompleted.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1609,6 +1710,27 @@ void NnExecutor::runDeferredBubbleShadowKv() {
 
 NnExecutorSyncProfile NnExecutor::getLastSyncProfile() const {
     return lastSyncProfile;
+}
+
+void NnExecutor::logKvPerf() const {
+    if (!kvOpTimingEnabled_) return;
+    const unsigned long long attempted = kvOpTiming_.shadowAttempted.load(std::memory_order_relaxed);
+    const unsigned long long completed = kvOpTiming_.shadowCompleted.load(std::memory_order_relaxed);
+    const double readyRate = attempted == 0ull ? 0.0 : (double)completed / (double)attempted;
+    std::printf("[kv-perf] node=%u kv_shift_primary_us=%llu kv_shift_shadow_us=%llu kv_att_us=%llu "
+                "shadow_compute_us=%llu shadow_attempted=%llu shadow_completed=%llu "
+                "shadow_ready_rate=%.4f convert_count=%u convert_us=%llu\n",
+        (unsigned)nodeIndex(),
+        kvOpTiming_.shiftPrimaryUs.load(std::memory_order_relaxed),
+        kvOpTiming_.shiftShadowUs.load(std::memory_order_relaxed),
+        kvOpTiming_.attUs.load(std::memory_order_relaxed),
+        kvOpTiming_.shadowComputeUs.load(std::memory_order_relaxed),
+        attempted,
+        completed,
+        readyRate,
+        (unsigned)kvConvertCount_,
+        kvConvertUsTotal_);
+    std::fflush(stdout);
 }
 
 void NnExecutor::refreshPointers() {

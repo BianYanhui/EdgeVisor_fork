@@ -996,6 +996,67 @@ static void inferenceRunOnce(AppInferenceContext *context, const char* prompt, N
         printf("%s\n", effectivePrompt.c_str());
     const auto evalWallStart = std::chrono::steady_clock::now();
     NnUint microbatchId = 0u;
+
+    // --- Teacher-forced perplexity / logits export -------------------------
+    // Off by default: EDGEVISOR_TEACHER_FORCE_EVAL_LAST=N enables it for the
+    // last N prompt tokens. Those positions run one token per forward so each
+    // step produces the logits for exactly one target, which is what a PPL
+    // comparison needs. Everything before them keeps the ordinary batched
+    // prefill path, so the only cost when the feature is on is the tail.
+    //
+    // EDGEVISOR_EVAL_PPL_FILE and EDGEVISOR_EVAL_LOGITS_BIN are optional
+    // side channels (JSONL per position, and raw FP32 logits rows), for
+    // comparing two precisions position by position.
+    const char *teacherForceEvalEnv = std::getenv("EDGEVISOR_TEACHER_FORCE_EVAL_LAST");
+    NnUint teacherForceEvalLast = 0u;
+    if (teacherForceEvalEnv != nullptr && teacherForceEvalEnv[0] != '\0') {
+        char *end = nullptr;
+        const long parsed = std::strtol(teacherForceEvalEnv, &end, 10);
+        if (end != teacherForceEvalEnv && *end == '\0' && parsed > 0) {
+            teacherForceEvalLast = (NnUint)parsed;
+        }
+    }
+    // nInputTokens - 1 logits are produced by the prefill, so that is the most
+    // positions a teacher-forced tail can cover.
+    if (teacherForceEvalLast > 0u && nInputTokens > 1) {
+        const NnUint maxEval = (NnUint)(nInputTokens - 1);
+        if (teacherForceEvalLast > maxEval) teacherForceEvalLast = maxEval;
+    } else {
+        teacherForceEvalLast = 0u;
+    }
+    const NnUint teacherForceSplitPos = (teacherForceEvalLast == 0u)
+        ? 0u : ((NnUint)nInputTokens - 1u - teacherForceEvalLast);
+    const char *evalPplPath = teacherForceEvalLast > 0u ? std::getenv("EDGEVISOR_EVAL_PPL_FILE") : nullptr;
+    const char *evalLogitsPath = teacherForceEvalLast > 0u ? std::getenv("EDGEVISOR_EVAL_LOGITS_BIN") : nullptr;
+    if (evalPplPath != nullptr && evalPplPath[0] == '\0') evalPplPath = nullptr;
+    if (evalLogitsPath != nullptr && evalLogitsPath[0] == '\0') evalLogitsPath = nullptr;
+    std::ofstream evalPplOut;
+    std::ofstream evalLogitsOut;
+    if (evalPplPath != nullptr) {
+        // Append, as the eval protocol asks: a driver can run several arms into
+        // one file. The mean NLL printed below still comes from this run only,
+        // so re-running an arm twice does not skew the summary line.
+        evalPplOut.open(evalPplPath, std::ios::out | std::ios::app);
+        if (!evalPplOut) {
+            throw std::runtime_error(std::string("Cannot open EDGEVISOR_EVAL_PPL_FILE: ") + evalPplPath);
+        }
+    }
+    if (evalLogitsPath != nullptr) {
+        evalLogitsOut.open(evalLogitsPath, std::ios::out | std::ios::binary | std::ios::app);
+        if (!evalLogitsOut) {
+            throw std::runtime_error(std::string("Cannot open EDGEVISOR_EVAL_LOGITS_BIN: ") + evalLogitsPath);
+        }
+    }
+    double evalNllSum = 0.0;
+    NnUint evalNllCount = 0u;
+    if (teacherForceEvalLast > 0u) {
+        std::printf("[ppl-eval] teacher_forced_last=%u split_pos=%u prompt_tokens=%d\n",
+            (unsigned)teacherForceEvalLast,
+            (unsigned)teacherForceSplitPos,
+            nInputTokens);
+        std::fflush(stdout);
+    }
+
     for (;;) {
         long remainingTokens = nInputTokens - 1 - (long)pos;
         if (remainingTokens <= 0)
@@ -1003,6 +1064,17 @@ static void inferenceRunOnce(AppInferenceContext *context, const char* prompt, N
         NnUint batchSize = remainingTokens < context->args->nBatches
             ? remainingTokens
             : context->args->nBatches;
+        // Never let a prefill chunk reach into the teacher-forced tail: those
+        // positions have to run one at a time so each forward yields exactly
+        // one row of next-token logits.
+        if (teacherForceEvalLast > 0u) {
+            if ((NnUint)pos >= teacherForceSplitPos) {
+                batchSize = 1u;
+            } else {
+                const NnUint toSplit = teacherForceSplitPos - (NnUint)pos;
+                if (batchSize > toSplit) batchSize = toSplit;
+            }
+        }
 
         context->inference->setBatchSize(batchSize);
         context->inference->setPosition(pos);
@@ -1013,7 +1085,18 @@ static void inferenceRunOnce(AppInferenceContext *context, const char* prompt, N
         // vocab matmul + logits gather entirely (all nodes stay consistent
         // via the control-packet flag).
         const bool isFinalChunk = (remainingTokens <= (long)batchSize);
-        context->inference->setSkipLogits(!context->args->lastStageSampling && !isFinalChunk);
+        // A teacher-forced tail step is always a non-final chunk of one token
+        // whose logits are the whole point, so it must ask for them. In eval
+        // mode the earlier chunks ask for them too: on a PP layout a skipped
+        // logits chunk is followed by a wrong logits row (the end segment is
+        // re-enabled without the gather having run), which is exactly the value
+        // the eval would score. Paying the vocab matmul on those chunks keeps
+        // the scored logits the real ones, and nothing outside eval mode is
+        // affected because the whole branch is gated on the env var.
+        const bool evalMode = (teacherForceEvalLast > 0u);
+        const bool isTeacherForcedStep = (evalMode && (NnUint)pos >= teacherForceSplitPos);
+        context->inference->setSkipLogits(
+            !context->args->lastStageSampling && !isFinalChunk && !evalMode);
         const auto microbatchWallStart = std::chrono::steady_clock::now();
         forwardOrRestart();
         const auto microbatchWallEnd = std::chrono::steady_clock::now();
@@ -1107,6 +1190,47 @@ static void inferenceRunOnce(AppInferenceContext *context, const char* prompt, N
 #endif
 
 
+        // --- Teacher-forced NLL for this position --------------------------
+        // pos+1 is always in range here: the loop stops at pos == nInputTokens-1,
+        // so every iteration has a real target token. logitsRow is the last row
+        // of this (single-token) forward, i.e. the distribution over the next
+        // token. Accumulated in double and normalized once at the end.
+        if (isTeacherForcedStep && (size_t)(pos + 1u) < (size_t)nInputTokens && vocabSize > 0u) {
+            const NnUint target = (NnUint)inputTokens[pos + 1u];
+            // Stable log-softmax: subtract the max before exponentiating so a
+            // large logit cannot overflow exp(); nll = -(x_t - max - log(sumExp)).
+            double maxL = (double)logitsRow[0];
+            NnUint argmax = 0u;
+            for (NnUint v = 1u; v < vocabSize; ++v) {
+                const double x = (double)logitsRow[v];
+                if (x > maxL) { maxL = x; argmax = v; }
+            }
+            double sumExp = 0.0;
+            for (NnUint v = 0u; v < vocabSize; ++v) {
+                sumExp += std::exp((double)logitsRow[v] - maxL);
+            }
+            const double logSumExp = std::log(sumExp);
+            const double targetLogit = (target < vocabSize) ? (double)logitsRow[target] : maxL;
+            const double nll = -(targetLogit - maxL - logSumExp);
+            evalNllSum += nll;
+            evalNllCount += 1u;
+            if (evalPplOut.is_open()) {
+                // One JSON object per position: the target token, its NLL, what
+                // the model would have picked, and the logit scale. Enough to
+                // diff two precisions position by position.
+                evalPplOut << "{\"pos\":" << (unsigned)pos
+                           << ",\"target\":" << (unsigned)target
+                           << ",\"nll\":" << nll
+                           << ",\"argmax\":" << (unsigned)argmax
+                           << ",\"max_logit\":" << maxL << "}\n";
+            }
+            if (evalLogitsOut.is_open()) {
+                // Raw FP32 rows, one per position, so an offline script can
+                // recompute NLL/KL at any temperature.
+                evalLogitsOut.write((const char *)logitsRow, (std::streamsize)((size_t)vocabSize * sizeof(float)));
+            }
+        }
+
         pos += batchSize;
         // 注意：这里是在“评估 prompt（不含最后一个 token）”的循环中，不能用 pos+1，
         // 否则在 pos==nInputTokens-1 时会越界，导致后续生成从错误 token 开始。
@@ -1133,6 +1257,22 @@ static void inferenceRunOnce(AppInferenceContext *context, const char* prompt, N
         evalTotalTime += evalTime + syncTime + evalBubbleTime;
     }
     const auto evalWallEnd = std::chrono::steady_clock::now();
+
+    // Teacher-forced PPL summary, exactly as the eval protocol specifies. It
+    // only prints when the mode ran (env var set and at least one position
+    // scored), so a normal eval() is byte-for-byte unchanged. The argmax match
+    // count goes to the caller through the JSONL side channel instead, which
+    // keeps this line parseable by a fixed format string.
+    if (teacherForceEvalLast > 0u && evalNllCount > 0u) {
+        const double meanNll = evalNllSum / (double)evalNllCount;
+        std::printf("[ppl-eval] tokens=%u mean_nll=%.6f ppl=%.4f\n",
+            (unsigned)evalNllCount,
+            meanNll,
+            std::exp(meanNll));
+        std::fflush(stdout);
+    }
+    if (evalPplOut.is_open()) evalPplOut.flush();
+    if (evalLogitsOut.is_open()) evalLogitsOut.flush();
     context->inference->setSkipLogits(false);
 
     // 生成阶段的起始 token 应该是 prompt 的最后一个 token（位置为 nInputTokens-1）
