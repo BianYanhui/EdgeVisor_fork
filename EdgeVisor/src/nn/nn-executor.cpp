@@ -1865,28 +1865,85 @@ bool NnExecutor::exportLayerKvRow(
             if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
             const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
             if (cfg == nullptr) continue;
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
             auto readOne = [&](NnUint bufIdx, std::vector<float> &dstRow, std::unordered_set<NnUint> &seen) {
                 if (seen.find(bufIdx) != seen.end()) return;
                 if (bufIdx >= cpuSeg->device->getBufferCount()) return;
 
                 const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-                if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-                if (position >= bSize.y) return;
+                const NnFloatType bType = bSize.floatType;
+                const bool quantCache = isKvQuantFloatType(bType);
+                if (!quantCache && bType != F_32) return;
+                if (bSize.x == 0u || bSize.y == 0u) return;
+                if (position >= cfg->seqLen) return;
 
                 const NnUint srcStart = partial ? rangeStart : cfg->kvStart;
                 const NnUint dstStart = partial ? 0u : cfg->kvStart;
                 const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
                 if (srcStart >= bSize.x || dstStart >= dstRow.size() || needLen == 0u) return;
 
-                const NnUint srcAvail = bSize.x - srcStart;
+                // Quantized K caches are per-slot byte layouts; bound channel
+                // reads by the KV row width instead of the raw buffer extent.
+                const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+                const NnUint srcAvail = (quantCache && isKCache)
+                    ? (kvWidth - srcStart)
+                    : (NnUint)bSize.x - srcStart;
                 const NnUint dstAvail = (NnUint)dstRow.size() - dstStart;
                 const NnUint readLen = std::min(needLen, std::min(srcAvail, dstAvail));
                 if (readLen == 0u) return;
 
-                const float *buf = (const float *)cpuSeg->device->buffers[bufIdx];
-                const float *src = buf + (NnSize)position * (NnSize)bSize.x + (NnSize)srcStart;
-                std::memcpy(dstRow.data() + dstStart, src, (size_t)readLen * sizeof(float));
+                NnByte *buf = cpuSeg->device->buffers[bufIdx];
+                float *dstPtr = dstRow.data() + dstStart;
+                bool readOk = false;
+                if (bType == F_32) {
+                    const float *src = (const float *)buf + (NnSize)position * (NnSize)bSize.x + (NnSize)srcStart;
+                    std::memcpy(dstPtr, src, (size_t)readLen * sizeof(float));
+                    readOk = true;
+                } else if (isKCache) {
+                    // K: per-slot [meta][sealed groups][FP32 residual], slot 0.
+                    const NnSize perSlotBytes = (NnSize)bSize.x;
+                    const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidth);
+                    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+                    if (perSlotBytes > (NnSize)kvCacheKMetaBytes() + residualBytes) {
+                        const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                        const NnByte *slotBase = buf;
+                        std::uint32_t sealedThrough;
+                        std::memcpy(&sealedThrough, slotBase, sizeof(sealedThrough));
+                        const NnByte *groupsBase = slotBase + kvCacheKMetaBytes();
+                        const float *residual = (const float *)(groupsBase + (NnSize)nGroups * groupBytes);
+                        assert((srcStart % KV_QUANT_GROUP_SIZE) == 0u);
+                        assert((readLen % KV_QUANT_GROUP_SIZE) == 0u);
+                        if ((NnUint)position < sealedThrough) {
+                            dequantizeKRowFromGroup(
+                                bType,
+                                groupsBase + (NnSize)((NnUint)position / KV_QUANT_GROUP_SIZE) * groupBytes,
+                                kvWidth,
+                                srcStart,
+                                readLen,
+                                (NnUint)position % KV_QUANT_GROUP_SIZE,
+                                dstPtr);
+                        } else {
+                            std::memcpy(dstPtr,
+                                residual + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + (NnSize)srcStart,
+                                (size_t)readLen * sizeof(float));
+                        }
+                        readOk = true;
+                    }
+                } else {
+                    // V: one quantized block row per token, slot 0 rows.
+                    const NnSize rowBytes = getBytes(bType, kvWidth);
+                    const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                    const NnByte *rowPtr = buf + (NnSize)position * rowBytes + (NnSize)(srcStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+                    assert((srcStart % KV_QUANT_GROUP_SIZE) == 0u);
+                    assert((readLen % KV_QUANT_GROUP_SIZE) == 0u);
+                    if (bType == F_Q4_KV)
+                        dequantizeQ4KvVToF32((const NnBlockQ4Kv *)rowPtr, dstPtr, readLen, 1u, 0u);
+                    else
+                        dequantizeQ2KvVToF32((const NnBlockQ2Kv *)rowPtr, dstPtr, readLen, 1u, 0u);
+                    readOk = true;
+                }
+                if (!readOk) return;
                 seen.insert(bufIdx);
                 readAny = true;
                 if (migrationVerboseLogEnabled()) {
@@ -1954,14 +2011,18 @@ bool NnExecutor::applyTransferredKvRow(
 
             const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
             if (cfg == nullptr) continue;
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
             auto writeOne = [&](NnUint bufIdx, const std::vector<float> &srcRow, std::unordered_set<NnUint> &written, const char *tag) {
                 if (written.find(bufIdx) != written.end()) return;
                 if (bufIdx >= cpuSeg->device->getBufferCount()) return;
 
                 const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-                if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-                if (position >= bSize.y) return;
+                const NnFloatType bType = bSize.floatType;
+                const bool quantCache = isKvQuantFloatType(bType);
+                if (!quantCache && bType != F_32) return;
+                if (bSize.x == 0u || bSize.y == 0u) return;
+                if (position >= cfg->seqLen) return;
 
                 const bool partial = rangeLen != 0u;
                 const NnUint dstStart = partial ? rangeStart : cfg->kvStart;
@@ -1969,14 +2030,73 @@ bool NnExecutor::applyTransferredKvRow(
                 const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
                 if (srcStart >= srcRow.size() || dstStart >= bSize.x || needLen == 0u) return;
 
+                // Quantized K caches are per-slot byte layouts; bound channel
+                // writes by the KV row width instead of the raw buffer extent.
+                const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+                const NnUint dstAvail = (quantCache && isKCache)
+                    ? (kvWidth - dstStart)
+                    : (NnUint)bSize.x - dstStart;
                 const NnUint srcAvail = (NnUint)srcRow.size() - srcStart;
-                const NnUint dstAvail = bSize.x - dstStart;
                 const NnUint writeLen = std::min(needLen, std::min(srcAvail, dstAvail));
                 if (writeLen == 0u) return;
 
-                float *buf = (float *)cpuSeg->device->buffers[bufIdx];
-                float *dst = buf + (NnSize)position * (NnSize)bSize.x + (NnSize)dstStart;
-                std::memcpy(dst, srcRow.data() + srcStart, (size_t)writeLen * sizeof(float));
+                NnByte *buf = cpuSeg->device->buffers[bufIdx];
+                bool writeOk = false;
+                if (bType == F_32) {
+                    float *dst = (float *)buf + (NnSize)position * (NnSize)bSize.x + (NnSize)dstStart;
+                    std::memcpy(dst, srcRow.data() + srcStart, (size_t)writeLen * sizeof(float));
+                    writeOk = true;
+                } else if (isKCache) {
+                    // K: write into the FP32 residual window; unseal the owning
+                    // group first on rollback, re-seal when the row completes
+                    // the group. Slot 0.
+                    const NnSize perSlotBytes = (NnSize)bSize.x;
+                    const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidth);
+                    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+                    if (perSlotBytes > (NnSize)kvCacheKMetaBytes() + residualBytes) {
+                        const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                        NnByte *slotBase = buf;
+                        std::uint32_t sealedThrough;
+                        std::memcpy(&sealedThrough, slotBase, sizeof(sealedThrough));
+                        NnByte *groupsBase = slotBase + kvCacheKMetaBytes();
+                        float *residual = (float *)(groupsBase + (NnSize)nGroups * groupBytes);
+                        const NnUint g = (NnUint)position / KV_QUANT_GROUP_SIZE;
+                        assert((dstStart % KV_QUANT_GROUP_SIZE) == 0u);
+                        assert((writeLen % KV_QUANT_GROUP_SIZE) == 0u);
+                        if ((NnUint)position < sealedThrough) {
+                            unsealKGroupKvToF32(bType, groupsBase + (NnSize)g * groupBytes, kvWidth, dstStart, writeLen, residual, kvWidth);
+                            sealedThrough = (std::uint32_t)(g * KV_QUANT_GROUP_SIZE);
+                            std::memcpy(slotBase, &sealedThrough, sizeof(sealedThrough));
+                        }
+                        std::memcpy(residual + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + (NnSize)dstStart,
+                            srcRow.data() + srcStart,
+                            (size_t)writeLen * sizeof(float));
+                        if ((position % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+                            assert(g < nGroups);
+                            NnByte *groupPtr = groupsBase + (NnSize)g * groupBytes;
+                            if (bType == F_Q4_KV)
+                                sealKGroupF32ToQ4Kv(residual, kvWidth, groupPtr, kvWidth, dstStart, writeLen);
+                            else
+                                sealKGroupF32ToQ2Kv(residual, kvWidth, groupPtr, kvWidth, dstStart, writeLen);
+                            sealedThrough = (std::uint32_t)((g + 1u) * KV_QUANT_GROUP_SIZE);
+                            std::memcpy(slotBase, &sealedThrough, sizeof(sealedThrough));
+                        }
+                        writeOk = true;
+                    }
+                } else {
+                    // V: quantize the row into 32-channel blocks, slot 0 rows.
+                    const NnSize rowBytes = getBytes(bType, kvWidth);
+                    const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                    NnByte *rowPtr = buf + (NnSize)position * rowBytes + (NnSize)(dstStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+                    assert((dstStart % KV_QUANT_GROUP_SIZE) == 0u);
+                    assert((writeLen % KV_QUANT_GROUP_SIZE) == 0u);
+                    if (bType == F_Q4_KV)
+                        quantizeF32ToQ4KvV(srcRow.data() + srcStart, (NnBlockQ4Kv *)rowPtr, writeLen, 1u, 0u);
+                    else
+                        quantizeF32ToQ2KvV(srcRow.data() + srcStart, (NnBlockQ2Kv *)rowPtr, writeLen, 1u, 0u);
+                    writeOk = true;
+                }
+                if (!writeOk) return;
                 written.insert(bufIdx);
                 wroteAny = true;
                 if (migrationVerboseLogEnabled()) {
@@ -2009,6 +2129,115 @@ bool NnExecutor::applyTransferredKvRow(
         std::fflush(stdout);
     }
     return wroteAny;
+}
+
+// Shared worker for promoteShadowKvLayer / demotePrimaryKvToShadow: walks every
+// segment that owns an OP_MULTIHEAD_ATT for `layerIndex`, derives the new K/V
+// buffer geometries for `targetKvType` and asks the owning device to convert
+// the buffer pair in place. Callers must refresh segment pointers afterwards.
+static bool convertExecutorKvBuffers(
+    NnNodeConfig *nodeConfig,
+    std::vector<std::unique_ptr<NnDeviceSegment>> &segments,
+    NnUint layerIndex,
+    NnFloatType targetKvType,
+    NnUint filledThrough,
+    NnUint *outConvertUs) {
+    if (outConvertUs != nullptr) *outConvertUs = 0u;
+    if (nodeConfig == nullptr || segments.empty()) return false;
+
+    bool convertedAny = false;
+    unsigned long long convertUsTotal = 0ull;
+
+    for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+        if (s >= segments.size()) continue;
+        NnDeviceSegment *baseSeg = segments[s].get();
+        if (baseSeg == nullptr) continue;
+        auto *cpuSeg = dynamic_cast<NnCpuDeviceSegment *>(baseSeg);
+        if (cpuSeg == nullptr || cpuSeg->device == nullptr) continue;
+
+        NnSegmentConfig *seg = &nodeConfig->segments[s];
+        for (NnUint i = 0; i < seg->nOps; ++i) {
+            const NnOpConfig &op = seg->ops[i];
+            if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
+            const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
+            if (cfg == nullptr) continue;
+
+            const NnUint kBuf = cfg->keyCacheBufferIndex;
+            const NnUint vBuf = cfg->valueCacheBufferIndex;
+            if (kBuf >= nodeConfig->nBuffers || vBuf >= nodeConfig->nBuffers) continue;
+            const NnSize3D &kOld = nodeConfig->buffers[kBuf].size;
+            const NnSize3D &vOld = nodeConfig->buffers[vBuf].size;
+            const NnFloatType srcKvType = kOld.floatType; // copy: conversion mutates the config
+            if (srcKvType == targetKvType) continue; // already at target precision
+
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
+            // The V cache stores seqLen * kvSlotCount token rows for both F32
+            // and quantized layouts, so derive the slot count from the V
+            // geometry and the op's seqLen (the K cache y means rows for F32
+            // but slots for quantized caches).
+            const NnUint kvSlotCount = (cfg->seqLen != 0u && ((NnSize)vOld.y % (NnSize)cfg->seqLen) == 0u)
+                ? (NnUint)((NnSize)vOld.y / (NnSize)cfg->seqLen)
+                : 1u;
+            const NnUint seqLen = cfg->seqLen;
+            NnSize3D newKSize;
+            NnSize3D newVSize;
+            if (targetKvType == F_32) {
+                newKSize = size2D(F_32, seqLen * kvSlotCount, kvWidth);
+                newVSize = size2D(F_32, seqLen * kvSlotCount, kvWidth);
+            } else if (isKvQuantFloatType(targetKvType)) {
+                newKSize = sizeKvCacheK(targetKvType, kvSlotCount, seqLen, kvWidth);
+                newVSize = sizeKvCacheV(targetKvType, kvSlotCount, seqLen, kvWidth);
+            } else {
+                continue;
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = cpuSeg->device->convertKvBufferPair(kBuf, vBuf, newKSize, newVSize, kvWidth, kvSlotCount, filledThrough);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (!ok) continue;
+            convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            convertedAny = true;
+            std::printf("🔀 [kv-convert] node=%u seg=%u layer=%u %s -> %s kvWidth=%u slots=%u filled=%u us=%llu\n",
+                (unsigned)nodeConfig->nodeIndex,
+                (unsigned)s,
+                (unsigned)layerIndex,
+                floatTypeToString(srcKvType),
+                floatTypeToString(targetKvType),
+                (unsigned)kvWidth,
+                (unsigned)kvSlotCount,
+                (unsigned)filledThrough,
+                (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            std::fflush(stdout);
+        }
+    }
+
+    if (outConvertUs != nullptr) *outConvertUs = (NnUint)convertUsTotal;
+    return convertedAny;
+}
+
+bool NnExecutor::promoteShadowKvLayer(NnUint layerIndex, NnFloatType targetKvType, NnUint filledThrough, NnUint *outConvertUs) {
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, outConvertUs);
+    if (any)
+        refreshPointers();
+    return any;
+}
+
+bool NnExecutor::demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKvType) {
+    if (nodeConfig == nullptr) return false;
+    // The primary cache does not track its own fill cursor; prefer the shadow
+    // fill bookkeeping for this layer and fall back to the execution cursor.
+    NnUint filledThrough = 0u;
+    if ((size_t)layerIndex < shadowFilledThrough_.size())
+        filledThrough = shadowFilledThrough_[(size_t)layerIndex];
+    if (netExecution != nullptr) {
+        const NnUint cursor = netExecution->position + netExecution->batchSize;
+        if (cursor > filledThrough)
+            filledThrough = cursor;
+    }
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, nullptr);
+    if (any)
+        refreshPointers();
+    return any;
 }
 
 NnUint NnExecutor::getTotalTime(NnExecutorStepType type) {

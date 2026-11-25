@@ -78,6 +78,22 @@ public:
     // executor after it has classified every segment; the device stores the
     // list and uses it to record per-segment cudaEvents.
     virtual void setLayerPerfSegments(const std::vector<NnLayerPerfSegmentBinding> & /*bindings*/) {}
+
+    // Mixed-precision KV cache conversion hook. Reallocates the (K, V) buffer
+    // pair to the element types/sizes described by newKSize/newVSize while
+    // converting existing contents in place. kvWidth is the per-token KV row
+    // width (channels), kvSlotCount the number of request slots and
+    // filledThrough the exclusive end position of valid tokens. Returns false
+    // when the backend does not support the requested conversion; backends
+    // that can serve it (CPU today, CUDA/Vulkan later) override this.
+    virtual bool convertKvBufferPair(
+        NnUint /*kBufferIndex*/,
+        NnUint /*vBufferIndex*/,
+        const NnSize3D & /*newKSize*/,
+        const NnSize3D & /*newVSize*/,
+        NnUint /*kvWidth*/,
+        NnUint /*kvSlotCount*/,
+        NnUint /*filledThrough*/) { return false; }
 };
 
 class NnNodeSynchronizer {
@@ -329,6 +345,15 @@ public:
         const std::vector<float> &vRow,
         NnUint rangeStart = 0u,
         NnUint rangeLen = 0u);
+    // Mixed-precision KV promotion: converts the redundant/shadow layer's
+    // quantized KV cache (e.g. Q2) to a higher precision (Q4 or F32) in place,
+    // preserving filledThrough tokens, then refreshes segment pointers.
+    // Reports the measured conversion time in microseconds.
+    bool promoteShadowKvLayer(NnUint layerIndex, NnFloatType targetKvType, NnUint filledThrough, NnUint *outConvertUs);
+    // Mixed-precision demotion: converts the layer's primary KV cache back to
+    // a quantized shadow precision (e.g. F32 or Q4 down to Q2) in place and
+    // refreshes segment pointers. Used by rollback / rejoin paths.
+    bool demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKvType);
     NnUint getTotalTime(NnExecutorStepType type);
 };
 

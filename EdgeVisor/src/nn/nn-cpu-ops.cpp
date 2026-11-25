@@ -3269,6 +3269,314 @@ static void shiftForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint bat
     }
 }
 
+// ======================================================================================
+// KIVI-style quantized KV cache ops (F_Q4_KV / F_Q2_KV)
+// ======================================================================================
+//
+// Buffer layouts (see sizeKvCacheK / sizeKvCacheV in nn-core.cpp):
+// - V cache: [seqLen * kvSlotCount] token rows of kvWidth channels; every row
+//   is quantized into kvWidth / 32 blocks (NnBlockQ4Kv / NnBlockQ2Kv).
+// - K cache: per-slot layout [meta 64B][sealed 32-token per-channel groups]
+//   [32-token FP32 residual]. meta[0] ("sealedThrough") is always a multiple
+//   of 32 and counts the tokens that have been sealed into groups.
+//
+// NnShiftOpCodeConfig mapping for the quantized path:
+// - kvRole selects the K (per-channel groups) or V (per-token blocks) path.
+// - dstRowStride/dstColStart describe a strided destination row (full-buffer
+//   + local-slice mode); with dstRowStride==0 the row width is the input
+//   width and colStart is 0.
+// - kvSlotStride is the per-slot destination stride: for V it counts token
+//   rows (row = slot * kvSlotStride + pos), for K it counts bytes per slot
+//   (slotBase = slot * kvSlotStride). kvSlotStride==0 means a single slot.
+
+namespace {
+
+inline std::uint16_t kvGroupReadU16(const NnByte *groupPtr, const NnSize byteOffset) {
+    std::uint16_t v;
+    std::memcpy(&v, groupPtr + byteOffset, sizeof(v));
+    return v;
+}
+
+inline std::uint32_t kvGroupReadU32(const NnByte *groupPtr, const NnSize byteOffset) {
+    std::uint32_t v;
+    std::memcpy(&v, groupPtr + byteOffset, sizeof(v));
+    return v;
+}
+
+inline void kvSlotReadSealedThrough(const NnByte *slotBase, std::uint32_t *sealedThrough) {
+    std::memcpy(sealedThrough, slotBase, sizeof(std::uint32_t));
+}
+
+inline void kvSlotWriteSealedThrough(NnByte *slotBase, const std::uint32_t sealedThrough) {
+    std::memcpy(slotBase, &sealedThrough, sizeof(std::uint32_t));
+}
+
+} // namespace
+
+static void shiftForward_F32_F32_QKV(NnFloatType kvType, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    ASSERT_EQ(context->inputSize.floatType, F_32);
+    assert(kvType == F_Q4_KV || kvType == F_Q2_KV);
+    ASSERT_EQ(context->outputSize.floatType, kvType);
+    ASSERT_EQ(context->outputSize.y, 1);
+
+    const NnShiftOpCodeConfig *config = (NnShiftOpCodeConfig *)context->opConfig;
+    const float *indexes = (float *)context->pipes[config->indexPipeIndex];
+    const float *slots = (config->kvSlotStride != 0u) ? (float *)context->pipes[config->slotPipeIndex] : nullptr;
+    const NnUint nCols = context->inputSize.x;
+    NnByte *output = context->output[0];
+
+    const NnUint kvWidth = (config->dstRowStride == 0u) ? nCols : config->dstRowStride;
+    const NnUint colStart = (config->dstRowStride == 0u) ? 0u : config->dstColStart;
+    ASSERT_EQ(colStart % KV_QUANT_GROUP_SIZE, 0u);
+    ASSERT_EQ(nCols % KV_QUANT_GROUP_SIZE, 0u);
+    assert(colStart + nCols <= kvWidth);
+
+    const bool asV = (config->kvRole == KV_ROLE_V) ||
+        (config->kvRole == KV_ROLE_NONE && (NnSize)context->outputSize.x == (NnSize)kvWidth);
+
+    if (asV) {
+        // V path: quantize each token row into 32-channel blocks.
+        const NnSize rowBytes = getBytes(kvType, kvWidth);
+        const NnSize blockBytes = (kvType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+        const NnUint nBlockCols = nCols / KV_QUANT_GROUP_SIZE;
+
+        for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
+            const NnUint pos = (NnUint)indexes[batchIndex];
+            const NnUint slotId = (slots != nullptr) ? (NnUint)slots[batchIndex] : 0u;
+            const NnSize row = (NnSize)slotId * (NnSize)config->kvSlotStride + (NnSize)pos;
+            const NnSize rowBase = row * rowBytes + (NnSize)(colStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+            assert(rowBase + (NnSize)nBlockCols * blockBytes <= (NnSize)context->outputSize.nBytes);
+            const float *x = (const float *)context->input[batchIndex];
+            SPLIT_THREADS(b0, b1, nBlockCols, nThreads, threadIndex);
+            for (NnUint i = b0; i < b1; i++) {
+                NnByte *dst = output + rowBase + (NnSize)i * blockBytes;
+                if (kvType == F_Q4_KV)
+                    quantizeF32ToQ4KvV(&x[i * KV_QUANT_GROUP_SIZE], (NnBlockQ4Kv *)dst, KV_QUANT_GROUP_SIZE, 1u, 0u);
+                else
+                    quantizeF32ToQ2KvV(&x[i * KV_QUANT_GROUP_SIZE], (NnBlockQ2Kv *)dst, KV_QUANT_GROUP_SIZE, 1u, 0u);
+            }
+        }
+        return;
+    }
+
+    // K path: per-channel sealed groups plus an FP32 residual window. All
+    // mutations happen on thread 0 so concurrent executor threads never race
+    // on the shared seal cursor / group image.
+    if (threadIndex != 0u)
+        return;
+
+    const NnSize perSlotBytes = (config->kvSlotStride != 0u)
+        ? (NnSize)config->kvSlotStride
+        : (NnSize)context->outputSize.x; // single-slot cache: x is the byte extent
+    const NnSize metaBytes = kvCacheKMetaBytes();
+    const NnSize groupBytes = kvCacheKGroupBytes(kvType, kvWidth);
+    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+    assert(perSlotBytes > metaBytes + residualBytes);
+    const NnUint nGroups = (NnUint)((perSlotBytes - metaBytes - residualBytes) / groupBytes);
+    assert((NnSize)nGroups * groupBytes + metaBytes + residualBytes == perSlotBytes);
+
+    for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
+        const NnUint pos = (NnUint)indexes[batchIndex];
+        const NnUint slotId = (slots != nullptr) ? (NnUint)slots[batchIndex] : 0u;
+        assert((NnSize)slotId * perSlotBytes + perSlotBytes <= (NnSize)context->outputSize.x);
+        NnByte *slotBase = output + (NnSize)slotId * perSlotBytes;
+        std::uint32_t sealedThrough;
+        kvSlotReadSealedThrough(slotBase, &sealedThrough);
+        NnByte *groupsBase = slotBase + metaBytes;
+        float *residual = (float *)(groupsBase + (NnSize)nGroups * groupBytes);
+
+        if (pos < sealedThrough) {
+            // Rollback / replay: restore the FP32 residual of the group that
+            // owns `pos` from its sealed quantized image and rewind the seal
+            // cursor so the group is re-sealed once its tokens are rewritten.
+            const NnUint g = pos / KV_QUANT_GROUP_SIZE;
+            unsealKGroupKvToF32(kvType, groupsBase + (NnSize)g * groupBytes, kvWidth, colStart, nCols, residual, kvWidth);
+            kvSlotWriteSealedThrough(slotBase, (std::uint32_t)(g * KV_QUANT_GROUP_SIZE));
+        }
+
+        std::memcpy(&residual[(NnSize)(pos % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + (NnSize)colStart],
+            context->input[batchIndex],
+            (NnSize)nCols * sizeof(float));
+
+        if ((pos % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+            const NnUint g = pos / KV_QUANT_GROUP_SIZE;
+            assert(g < nGroups);
+            NnByte *groupPtr = groupsBase + (NnSize)g * groupBytes;
+            if (kvType == F_Q4_KV)
+                sealKGroupF32ToQ4Kv(residual, kvWidth, groupPtr, kvWidth, colStart, nCols);
+            else
+                sealKGroupF32ToQ2Kv(residual, kvWidth, groupPtr, kvWidth, colStart, nCols);
+            kvSlotWriteSealedThrough(slotBase, (std::uint32_t)((g + 1u) * KV_QUANT_GROUP_SIZE));
+        }
+    }
+}
+
+static void shiftForward_F32_F32_Q4KV(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    shiftForward_F32_F32_QKV(F_Q4_KV, nThreads, threadIndex, batchSize, context);
+}
+
+static void shiftForward_F32_F32_Q2KV(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    shiftForward_F32_F32_QKV(F_Q2_KV, nThreads, threadIndex, batchSize, context);
+}
+
+// Attention over a quantized KV cache. Sealed K groups are dequantized
+// straight from their SoA quantized image and V rows are dequantized one
+// 32-channel block at a time on the fly; no full [seqLen, kvDim] FP32 copy of
+// either cache is ever materialized.
+static void multiHeadAttForward_F32_QKV_F32(NnFloatType kvType, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnMultiHeadAttOpConfig *config = (NnMultiHeadAttOpConfig *)context->opConfig;
+    assert(kvType == F_Q4_KV || kvType == F_Q2_KV);
+    ASSERT_EQ(context->inputSize.floatType, F_32);
+    ASSERT_EQ(context->outputSize.floatType, F_32);
+
+    float *query = (float *)context->buffers[config->queryBufferIndex];
+    NnByte *keyCache = context->buffers[config->keyCacheBufferIndex];
+    NnByte *valueCache = context->buffers[config->valueCacheBufferIndex];
+    float *att = (float *)context->buffers[config->attBufferIndex];
+    const float *positions = (float *)context->pipes[config->positionPipeIndex];
+    const float *slots = (config->kvSlotStride != 0u) ? (float *)context->pipes[config->slotPipeIndex] : nullptr;
+
+    const NnUint headDim = config->headDim;
+    assert(headDim != 0u);
+    const NnSize3D &kSize = context->bufferConfigs[config->keyCacheBufferIndex].size;
+    const NnSize3D &vSize = context->bufferConfigs[config->valueCacheBufferIndex].size;
+    ASSERT_EQ(kSize.floatType, kvType);
+    ASSERT_EQ(vSize.floatType, kvType);
+
+    // Global KV row width: the V cache stores one quantized row per token.
+    const NnUint kvWidth = vSize.x;
+    const NnUint kvSlotCount = (kSize.y != 0u) ? kSize.y : 1u;
+    const NnSize kPerSlotBytes = (NnSize)kSize.x;
+    ASSERT_EQ((NnUint)((NnSize)vSize.y % (NnSize)kvSlotCount), 0u);
+    const NnSize vRowsPerSlot = (NnSize)vSize.y / (NnSize)kvSlotCount;
+
+    const NnSize metaBytes = kvCacheKMetaBytes();
+    const NnSize groupBytes = kvCacheKGroupBytes(kvType, kvWidth);
+    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+    const NnUint nGroups = (NnUint)((config->seqLen + KV_QUANT_GROUP_SIZE - 1u) / KV_QUANT_GROUP_SIZE);
+    ASSERT_EQ((NnUint)kPerSlotBytes, (NnUint)(metaBytes + (NnSize)nGroups * groupBytes + residualBytes));
+
+    const NnSize vRowBytes = getBytes(kvType, kvWidth);
+    const NnSize blockBytes = (kvType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+    assert((headDim % KV_QUANT_GROUP_SIZE) == 0u); // heads stay V block-aligned
+    assert((config->kvStart % KV_QUANT_GROUP_SIZE) == 0u);
+
+    assert(config->nKvHeads != 0u);
+    assert((config->nHeads % config->nKvHeads) == 0u);
+    const NnUint kvMul = config->nHeads / config->nKvHeads;
+    const float headDimRoot = sqrtf(headDim);
+    assert((config->kvStart % headDim) == 0u);
+    assert((config->kvDim0 % headDim) == 0u);
+    const NnUint kvHeadStart = config->kvStart / headDim;
+    const NnUint kvHeads0 = config->kvDim0 / headDim;
+    const NnUint qStride = config->qStride == 0u ? config->qSliceD0 : config->qStride;
+    const NnUint qHeadStart = config->qStart / headDim;
+
+    SPLIT_THREADS(h0Start, h0End, config->nHeads0, nThreads, threadIndex);
+
+    for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
+        float *y = (float *)context->output[batchIndex];
+        float *q = &query[batchIndex * qStride + config->qStart];
+        const NnUint pos = (NnUint)positions[batchIndex];
+        assert(pos < config->seqLen);
+        const NnUint slotId = (slots != nullptr) ? (NnUint)slots[batchIndex] : 0u;
+        assert((NnSize)slotId < (NnSize)kvSlotCount);
+
+        NnByte *kSlotBase = keyCache + (NnSize)slotId * kPerSlotBytes;
+        NnByte *vSlotBase = valueCache + (NnSize)slotId * vRowsPerSlot * vRowBytes;
+
+        std::uint32_t sealedMeta;
+        kvSlotReadSealedThrough(kSlotBase, &sealedMeta);
+        const NnUint sealedTokens = std::min(((pos + 1u) / KV_QUANT_GROUP_SIZE) * KV_QUANT_GROUP_SIZE, (NnUint)sealedMeta);
+        const NnUint nSealedGroups = sealedTokens / KV_QUANT_GROUP_SIZE;
+        const NnByte *groupsBase = kSlotBase + metaBytes;
+        const float *residual = (const float *)(groupsBase + (NnSize)nGroups * groupBytes);
+
+        for (NnUint h0 = h0Start; h0 < h0End; h0++) {
+            const float *hQ = &q[h0 * headDim];
+            const NnUint globalQHead = qHeadStart + h0;
+            const NnUint globalKvHead = globalQHead / kvMul;
+            const long localKvHeadSigned = (long)globalKvHead - (long)kvHeadStart;
+            assert(localKvHeadSigned >= 0);
+            const NnUint localKvHead = (NnUint)localKvHeadSigned;
+            assert(localKvHead < kvHeads0);
+            const NnUint kvOffset = config->kvStart + localKvHead * headDim;
+            float *hAtt = &att[(NnSize)batchIndex * (NnSize)config->nHeads0 * (NnSize)config->seqLen + (NnSize)h0 * (NnSize)config->seqLen];
+
+            // Scores: sealed groups are dequantized straight from their SoA
+            // image (one d/m/qs load per channel serves all 32 tokens through
+            // a 32-float stack accumulator). Tokens past the last seal read
+            // the FP32 residual window directly.
+            for (NnUint g = 0; g < nSealedGroups; g++) {
+                const NnByte *groupPtr = groupsBase + (NnSize)g * groupBytes;
+                float acc[KV_QUANT_GROUP_SIZE];
+                for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++)
+                    acc[t] = 0.0f;
+                for (NnUint ch = 0; ch < headDim; ch++) {
+                    const NnUint channel = kvOffset + ch;
+                    const float dVal = nnHalfToFloat(kvGroupReadU16(groupPtr, (NnSize)channel * 2u));
+                    const float mVal = nnHalfToFloat(kvGroupReadU16(groupPtr, (NnSize)kvWidth * 2u + (NnSize)channel * 2u));
+                    const float qv = hQ[ch];
+                    if (kvType == F_Q4_KV) {
+                        for (NnUint w = 0; w < 4u; w++) {
+                            const std::uint32_t word = kvGroupReadU32(groupPtr, (NnSize)kvWidth * 4u + ((NnSize)w * kvWidth + (NnSize)channel) * 4u);
+                            const NnUint t0 = w * 8u;
+                            for (NnUint b = 0; b < 8u; b++)
+                                acc[t0 + b] += qv * (mVal + (float)((word >> (b * 4u)) & 0xFu) * dVal);
+                        }
+                    } else {
+                        for (NnUint w = 0; w < 2u; w++) {
+                            const std::uint32_t word = kvGroupReadU32(groupPtr, (NnSize)kvWidth * 4u + ((NnSize)w * kvWidth + (NnSize)channel) * 4u);
+                            const NnUint t0 = w * 16u;
+                            for (NnUint b = 0; b < 16u; b++)
+                                acc[t0 + b] += qv * (mVal + (float)((word >> (b * 2u)) & 0x3u) * dVal);
+                        }
+                    }
+                }
+                for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++)
+                    hAtt[g * KV_QUANT_GROUP_SIZE + t] = acc[t] / headDimRoot;
+            }
+            for (NnUint t = sealedTokens; t <= pos; t++) {
+                const float *row = &residual[(NnSize)(t % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth];
+                float score = 0.0f;
+                for (NnUint ch = 0; ch < headDim; ch++)
+                    score += hQ[ch] * row[kvOffset + ch];
+                hAtt[t] = score / headDimRoot;
+            }
+
+            softmax_F32(hAtt, pos + 1u);
+
+            // Weighted V sum: each token row is dequantized one 32-channel
+            // block at a time, right when it is consumed.
+            float *hY = &y[h0 * headDim];
+            std::memset(hY, 0, headDim * sizeof(float));
+            const NnUint nHeadBlocks = headDim / KV_QUANT_GROUP_SIZE;
+            for (NnUint p = 0; p <= pos; p++) {
+                const NnByte *vRowPtr = vSlotBase + (NnSize)p * vRowBytes + (NnSize)(kvOffset / KV_QUANT_GROUP_SIZE) * blockBytes;
+                const float posA = hAtt[p];
+                for (NnUint bi = 0; bi < nHeadBlocks; bi++) {
+                    float vals[KV_QUANT_GROUP_SIZE];
+                    if (kvType == F_Q4_KV)
+                        dequantizeQ4KvVToF32((const NnBlockQ4Kv *)(vRowPtr + (NnSize)bi * blockBytes), vals, KV_QUANT_GROUP_SIZE, 1u, 0u);
+                    else
+                        dequantizeQ2KvVToF32((const NnBlockQ2Kv *)(vRowPtr + (NnSize)bi * blockBytes), vals, KV_QUANT_GROUP_SIZE, 1u, 0u);
+                    float *dst = &hY[bi * KV_QUANT_GROUP_SIZE];
+                    for (NnUint j = 0; j < KV_QUANT_GROUP_SIZE; j++)
+                        dst[j] += posA * vals[j];
+                }
+            }
+        }
+    }
+}
+
+static void multiHeadAttForward_F32_Q4KV_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    multiHeadAttForward_F32_QKV_F32(F_Q4_KV, nThreads, threadIndex, batchSize, context);
+}
+
+static void multiHeadAttForward_F32_Q2KV_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    multiHeadAttForward_F32_QKV_F32(F_Q2_KV, nThreads, threadIndex, batchSize, context);
+}
+
 static void softmaxForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     assert(*context->input == *context->output);
 
@@ -3417,6 +3725,8 @@ NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
     }
     if (code == OP_MULTIHEAD_ATT) {
         if (quantType == F32_F32_F32) return multiHeadAttForward_F32_F32;
+        if (quantType == F32_Q4KV_F32) return multiHeadAttForward_F32_Q4KV_F32;
+        if (quantType == F32_Q2KV_F32) return multiHeadAttForward_F32_Q2KV_F32;
     }
     if (code == OP_GELU) {
         if (quantType == F32_F32_F32) return geluForward_F32_F32_F32;
@@ -3444,6 +3754,8 @@ NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
     }
     if (code == OP_SHIFT) {
         if (quantType == F32_F32_F32) return shiftForward_F32_F32;
+        if (quantType == F32_F32_Q4KV) return shiftForward_F32_F32_Q4KV;
+        if (quantType == F32_F32_Q2KV) return shiftForward_F32_F32_Q2KV;
     }
     if (code == OP_SOFTMAX) {
         if (quantType == F32_F32_F32) return softmaxForward_F32_F32;

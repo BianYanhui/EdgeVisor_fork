@@ -2,8 +2,11 @@
 #include "nn-config-builder.hpp"
 #include "nn-cpu.hpp"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 
 #define DIM 32
 #define N_BATCHES 2
@@ -185,10 +188,444 @@ void testSynchronousShadowKv() {
     releaseNodeConfig(&node);
 }
 
+// ======================================================================================
+// Mixed-precision KV cache graph tests (Q4/Q2 SHIFT + MULTIHEAD_ATT + executor)
+// ======================================================================================
+
+namespace {
+
+const NnUint KVX_SEQ_LEN = 64u;
+const NnUint KVX_KV_DIM = 64u;
+const NnUint KVX_HEAD_DIM = 32u;
+const NnUint KVX_N_HEADS = 4u;
+const NnUint KVX_N_KV_HEADS = 2u;
+const NnUint KVX_Q_DIM = KVX_N_HEADS * KVX_HEAD_DIM;
+const NnUint KVX_N_BATCHES = 1u;
+
+float kvxValue(NnUint pos, NnUint c, NnUint salt) {
+    std::uint32_t x = 2166136261u ^ salt ^ (pos * 2654435761u) ^ (c * 40503u);
+    x ^= x >> 13;
+    x *= 1274126177u;
+    x ^= x >> 16;
+    return ((float)(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+}
+
+void kvxRequireClose(const char *name, const std::vector<float> &actual, const std::vector<float> &expected, float maxAbs) {
+    float maxErr = 0.0f;
+    NnUint idx = 0u;
+    for (NnUint i = 0; i < expected.size(); i++) {
+        const float e = fabsf(actual[i] - expected[i]);
+        if (e > maxErr) {
+            maxErr = e;
+            idx = i;
+        }
+    }
+    if (maxErr > maxAbs) {
+        std::fprintf(stderr, "FAIL %s: max_abs=%g at [%u] actual=%g expected=%g\n",
+            name, (double)maxErr, (unsigned)idx, (double)actual[idx], (double)expected[idx]);
+        std::fflush(stderr);
+        std::exit(1);
+    }
+}
+
+// Analytic attention reference over the FP32 token rows (mirrors the F32
+// kernel: shared-max softmax over pos+1, GQA kv-head mapping).
+void kvxGoldenZ(
+    const std::vector<std::vector<float>> &kRows,
+    const std::vector<std::vector<float>> &vRows,
+    const std::vector<float> &q,
+    NnUint pos,
+    std::vector<float> &out) {
+    out.assign(KVX_Q_DIM, 0.0f);
+    const float invRoot = 1.0f / sqrtf((float)KVX_HEAD_DIM);
+    const NnUint kvMul = KVX_N_HEADS / KVX_N_KV_HEADS;
+    for (NnUint h = 0; h < KVX_N_HEADS; h++) {
+        const NnUint kvHead = h / kvMul;
+        const float *qh = &q[h * KVX_HEAD_DIM];
+        float scores[KVX_SEQ_LEN];
+        float maxv = 0.0f;
+        for (NnUint t = 0; t <= pos; t++) {
+            float dot = 0.0f;
+            for (NnUint c = 0; c < KVX_HEAD_DIM; c++)
+                dot += qh[c] * kRows[t][kvHead * KVX_HEAD_DIM + c];
+            scores[t] = dot * invRoot;
+            if (t == 0u || scores[t] > maxv) maxv = scores[t];
+        }
+        float sum = 0.0f;
+        for (NnUint t = 0; t <= pos; t++) {
+            scores[t] = expf(scores[t] - maxv);
+            sum += scores[t];
+        }
+        if (sum == 0.0f) sum = 0.000001f;
+        for (NnUint t = 0; t <= pos; t++)
+            scores[t] /= sum;
+        float *dst = &out[h * KVX_HEAD_DIM];
+        for (NnUint t = 0; t <= pos; t++) {
+            const float w = scores[t];
+            for (NnUint c = 0; c < KVX_HEAD_DIM; c++)
+                dst[c] += w * vRows[t][kvHead * KVX_HEAD_DIM + c];
+        }
+    }
+}
+
+// One-node graph: shift_k -> shift_v -> multihead_att over a (possibly
+// quantized) KV cache pair, executed through NnExecutor.
+struct KvMixedNet {
+    NnFloatType kvType = F_32;
+    NnNetConfig net{};
+    NnNodeConfig node{};
+    NnUint posPipe = 0u, slotPipe = 0u, xkPipe = 0u, xvPipe = 0u;
+    NnUint qBuf = 0u, attBuf = 0u, zBuf = 0u, kBuf = 0u, vBuf = 0u;
+    NnNetExecution *execution = nullptr;
+    NnCpuDevice *device = nullptr;
+    std::vector<NnExecutorDevice> devices;
+    NnFakeNodeSynchronizer synchronizer;
+    NnExecutor *executor = nullptr;
+    bool built = false;
+
+    void build(NnFloatType kvType_) {
+        kvType = kvType_;
+        NnNetConfigBuilder netBuilder(1u, KVX_N_BATCHES);
+        posPipe = netBuilder.addPipe("POS", size2D(F_32, KVX_N_BATCHES, 1u));
+        slotPipe = netBuilder.addPipe("SLOT", size2D(F_32, KVX_N_BATCHES, 1u));
+        xkPipe = netBuilder.addPipe("XK", size2D(F_32, KVX_N_BATCHES, KVX_KV_DIM));
+        xvPipe = netBuilder.addPipe("XV", size2D(F_32, KVX_N_BATCHES, KVX_KV_DIM));
+
+        NnNodeConfigBuilder nodeBuilder(0u);
+        qBuf = nodeBuilder.addBuffer("q", size2D(F_32, KVX_N_BATCHES, KVX_Q_DIM));
+        attBuf = nodeBuilder.addBuffer("att", size2D(F_32, KVX_N_BATCHES, KVX_N_HEADS * KVX_SEQ_LEN));
+        zBuf = nodeBuilder.addBuffer("z", size2D(F_32, KVX_N_BATCHES, KVX_Q_DIM));
+        if (isKvQuantFloatType(kvType_)) {
+            kBuf = nodeBuilder.addBuffer("k_cache", sizeKvCacheK(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
+            vBuf = nodeBuilder.addBuffer("v_cache", sizeKvCacheV(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
+        } else {
+            kBuf = nodeBuilder.addBuffer("k_cache", size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
+            vBuf = nodeBuilder.addBuffer("v_cache", size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
+        }
+
+        const bool quant = isKvQuantFloatType(kvType_);
+        // kvSlotStride: K shift counts bytes per slot, V shift counts token
+        // rows per slot; F32 caches keep the legacy element stride.
+        const NnUint kSlotStride = quant
+            ? (NnUint)sizeKvCacheK(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM).nBytesXY
+            : KVX_SEQ_LEN * KVX_KV_DIM;
+        const NnUint vSlotStride = quant ? KVX_SEQ_LEN : KVX_SEQ_LEN * KVX_KV_DIM;
+
+        NnSegmentConfigBuilder seg;
+        seg.addOp(OP_SHIFT, "shift_k", 0u,
+            pointerBatchConfig(SRC_PIPE, xkPipe),
+            pointerRawConfig(SRC_BUFFER, kBuf),
+            size0(),
+            NnShiftOpCodeConfig{posPipe, 0u, 0u, 0u, slotPipe, kSlotStride, (NnUint)KV_ROLE_K});
+        seg.addOp(OP_SHIFT, "shift_v", 0u,
+            pointerBatchConfig(SRC_PIPE, xvPipe),
+            pointerRawConfig(SRC_BUFFER, vBuf),
+            size0(),
+            NnShiftOpCodeConfig{posPipe, 0u, 0u, 0u, slotPipe, vSlotStride, (NnUint)KV_ROLE_V});
+        seg.addOp(OP_MULTIHEAD_ATT, "att", 0u,
+            pointerBatchConfig(SRC_BUFFER, zBuf),
+            pointerBatchConfig(SRC_BUFFER, zBuf),
+            size0(),
+            NnMultiHeadAttOpConfig{
+                KVX_N_HEADS, KVX_N_HEADS, KVX_N_KV_HEADS, KVX_HEAD_DIM, KVX_SEQ_LEN,
+                KVX_Q_DIM, KVX_N_KV_HEADS * KVX_HEAD_DIM,
+                0u, KVX_Q_DIM,
+                0u, KVX_N_KV_HEADS * KVX_HEAD_DIM,
+                posPipe, qBuf, kBuf, vBuf, attBuf, slotPipe, vSlotStride});
+        nodeBuilder.addSegment(seg.build());
+
+        net = netBuilder.build();
+        node = nodeBuilder.build();
+        built = true;
+    }
+
+    void start() {
+        assert(built);
+        execution = new NnNetExecution(1u, &net);
+        execution->setBatchSize(KVX_N_BATCHES);
+        device = new NnCpuDevice(&net, &node, execution);
+        devices.emplace_back(device, -1, -1);
+        executor = new NnExecutor(&net, &node, &devices, execution, &synchronizer, false);
+        // Zero the caches so the quantized K meta (sealedThrough) and the V
+        // blocks start deterministic.
+        std::memset(device->buffers[kBuf], 0, node.buffers[kBuf].size.nBytes);
+        std::memset(device->buffers[vBuf], 0, node.buffers[vBuf].size.nBytes);
+    }
+
+    void release() {
+        if (executor != nullptr) {
+            delete executor;
+            executor = nullptr;
+        }
+        // devices owns the NnCpuDevice through its unique_ptr.
+        devices.clear();
+        device = nullptr;
+        if (execution != nullptr) {
+            delete execution;
+            execution = nullptr;
+        }
+        if (built) {
+            releaseNetConfig(&net);
+            releaseNodeConfig(&node);
+            built = false;
+        }
+    }
+
+    void fillQ(const std::vector<float> &q) {
+        std::memcpy(device->buffers[qBuf], q.data(), q.size() * sizeof(float));
+    }
+
+    void runToken(NnUint pos) {
+        float *pp = (float *)execution->pipes[posPipe];
+        float *sp = (float *)execution->pipes[slotPipe];
+        pp[0] = (float)pos;
+        sp[0] = 0.0f;
+        float *xk = (float *)execution->pipes[xkPipe];
+        float *xv = (float *)execution->pipes[xvPipe];
+        for (NnUint c = 0; c < KVX_KV_DIM; c++) {
+            xk[c] = kvxValue(pos, c, 1u);
+            xv[c] = kvxValue(pos, c, 2u);
+        }
+        execution->setPosition(pos);
+        executor->forward();
+    }
+
+    void readZ(std::vector<float> &out) {
+        out.assign(KVX_Q_DIM, 0.0f);
+        std::memcpy(out.data(), device->buffers[zBuf], KVX_Q_DIM * sizeof(float));
+    }
+};
+
+void kvxBuildRows(std::vector<std::vector<float>> &kRows, std::vector<std::vector<float>> &vRows, std::vector<float> &q) {
+    kRows.assign(KVX_SEQ_LEN, std::vector<float>());
+    vRows.assign(KVX_SEQ_LEN, std::vector<float>());
+    for (NnUint t = 0; t < KVX_SEQ_LEN; t++) {
+        kRows[t].resize(KVX_KV_DIM);
+        vRows[t].resize(KVX_KV_DIM);
+        for (NnUint c = 0; c < KVX_KV_DIM; c++) {
+            kRows[t][c] = kvxValue(t, c, 1u);
+            vRows[t][c] = kvxValue(t, c, 2u);
+        }
+    }
+    q.resize(KVX_Q_DIM);
+    for (NnUint i = 0; i < KVX_Q_DIM; i++)
+        q[i] = kvxValue(i, 0u, 3u);
+}
+
+// Runs 0..40, replays 30/31 across the seal boundary, continues to 46, and
+// compares the attention outputs of the quantized graph against the F32 (G0)
+// graph executed with the identical token sequence.
+void testMixedPrecisionKvGraph(NnFloatType kvType, float epsilon) {
+    std::vector<std::vector<float>> kRows, vRows;
+    std::vector<float> q;
+    kvxBuildRows(kRows, vRows, q);
+
+    std::vector<float> golden31, golden40, golden46;
+    kvxGoldenZ(kRows, vRows, q, 31u, golden31);
+    kvxGoldenZ(kRows, vRows, q, 40u, golden40);
+    kvxGoldenZ(kRows, vRows, q, 46u, golden46);
+
+    std::vector<float> f32_31, f32_40, f32_46;
+    {
+        KvMixedNet g;
+        g.build(F_32);
+        g.start();
+        g.fillQ(q);
+        for (NnUint pos = 0; pos <= 31u; pos++) g.runToken(pos);
+        g.readZ(f32_31);
+        for (NnUint pos = 32u; pos <= 40u; pos++) g.runToken(pos);
+        g.readZ(f32_40);
+        g.runToken(30u); // rollback replay across the seal boundary
+        g.runToken(31u);
+        for (NnUint pos = 32u; pos <= 46u; pos++) g.runToken(pos);
+        g.readZ(f32_46);
+        g.release();
+    }
+    // The F32 graph must match the analytic reference exactly (sanity).
+    kvxRequireClose("kvGraph_F32_golden31", f32_31, golden31, 1e-4f);
+    kvxRequireClose("kvGraph_F32_golden40", f32_40, golden40, 1e-4f);
+    kvxRequireClose("kvGraph_F32_golden46", f32_46, golden46, 1e-4f);
+
+    KvMixedNet g;
+    g.build(kvType);
+    g.start();
+    g.fillQ(q);
+    std::vector<float> z;
+    for (NnUint pos = 0; pos <= 31u; pos++) g.runToken(pos);
+    g.readZ(z);
+    kvxRequireClose("kvGraph_quant31", z, f32_31, epsilon);
+    for (NnUint pos = 32u; pos <= 40u; pos++) g.runToken(pos);
+    g.readZ(z);
+    kvxRequireClose("kvGraph_quant40", z, f32_40, epsilon);
+    g.runToken(30u);
+    g.runToken(31u);
+    for (NnUint pos = 32u; pos <= 46u; pos++) g.runToken(pos);
+    g.readZ(z);
+    kvxRequireClose("kvGraph_quant46", z, f32_46, epsilon);
+    g.release();
+
+    printf("✅ %24s passed\n",
+        kvType == F_Q4_KV ? "kvGraph_Q4_vs_F32" : "kvGraph_Q2_vs_F32");
+    fflush(stdout);
+}
+
+// Cross-precision KV row transfer: export single rows from a Q2 cache, apply
+// them into a fresh Q4 cache (and from Q4 into an F32 cache), then verify the
+// receiving graph reproduces the reference attention output.
+void testKvRowCrossPrecisionTransfer() {
+    std::vector<std::vector<float>> kRows, vRows;
+    std::vector<float> q;
+    kvxBuildRows(kRows, vRows, q);
+
+    KvMixedNet src;
+    src.build(F_Q2_KV);
+    src.start();
+    src.fillQ(q);
+    for (NnUint pos = 0; pos <= 40u; pos++)
+        src.runToken(pos);
+
+    // Export from the Q2 cache and compare against the original FP32 rows.
+    for (NnUint p = 0; p <= 40u; p++) {
+        std::vector<float> kRow, vRow;
+        const bool ok = src.executor->exportLayerKvRow(0u, p, KVX_KV_DIM, kRow, vRow);
+        assert(ok);
+        assert(kRow.size() == KVX_KV_DIM && vRow.size() == KVX_KV_DIM);
+        kvxRequireClose("kvExport_Q2_k", kRow, kRows[p], 0.30f);
+        kvxRequireClose("kvExport_Q2_v", vRow, vRows[p], 0.30f);
+    }
+
+    // Apply the exported rows into a fresh Q4 cache, then keep running tokens
+    // and compare attention against the analytic reference.
+    KvMixedNet dst;
+    dst.build(F_Q4_KV);
+    dst.start();
+    dst.fillQ(q);
+    for (NnUint p = 0; p <= 40u; p++) {
+        std::vector<float> kRow, vRow;
+        const bool okSrc = src.executor->exportLayerKvRow(0u, p, KVX_KV_DIM, kRow, vRow);
+        assert(okSrc);
+        const bool ok = dst.executor->applyTransferredKvRow(0u, p, kRow, vRow);
+        assert(ok);
+    }
+    for (NnUint pos = 41u; pos <= 46u; pos++)
+        dst.runToken(pos);
+    std::vector<float> golden46, z;
+    kvxGoldenZ(kRows, vRows, q, 46u, golden46);
+    dst.readZ(z);
+    kvxRequireClose("kvApply_Q4_from_Q2", z, golden46, 0.45f);
+
+    // Q4 -> F32: export from the Q4 cache into a fresh F32 cache.
+    KvMixedNet dstF;
+    dstF.build(F_32);
+    dstF.start();
+    dstF.fillQ(q);
+    for (NnUint p = 0; p <= 40u; p++) {
+        std::vector<float> kRow, vRow;
+        const bool okSrc = dst.executor->exportLayerKvRow(0u, p, KVX_KV_DIM, kRow, vRow);
+        assert(okSrc);
+        kvxRequireClose("kvExport_Q4_k", kRow, kRows[p], 0.10f);
+        kvxRequireClose("kvExport_Q4_v", vRow, vRows[p], 0.10f);
+        const bool ok = dstF.executor->applyTransferredKvRow(0u, p, kRow, vRow);
+        assert(ok);
+    }
+    for (NnUint pos = 41u; pos <= 46u; pos++)
+        dstF.runToken(pos);
+    dstF.readZ(z);
+    kvxRequireClose("kvApply_F32_from_Q4", z, golden46, 0.20f);
+
+    src.release();
+    dst.release();
+    dstF.release();
+
+    printf("✅ %24s passed\n", "kvRowCrossPrecision");
+    fflush(stdout);
+}
+
+// promoteShadowKvLayer (Q2 -> Q4, Q2 -> F32) and demotePrimaryKvToShadow
+// (F32 -> Q2): the buffers swap precision mid-stream, later tokens keep
+// running correctly and a rollback replay stays consistent.
+void testKvPromoteDemote() {
+    std::vector<std::vector<float>> kRows, vRows;
+    std::vector<float> q;
+    kvxBuildRows(kRows, vRows, q);
+
+    std::vector<float> golden60, golden63;
+    kvxGoldenZ(kRows, vRows, q, 60u, golden60);
+    kvxGoldenZ(kRows, vRows, q, 63u, golden63);
+
+    {
+        KvMixedNet g;
+        g.build(F_Q2_KV);
+        g.start();
+        g.fillQ(q);
+        for (NnUint pos = 0; pos <= 40u; pos++)
+            g.runToken(pos);
+
+        NnUint convertUs = 0u;
+        const bool okQ4 = g.executor->promoteShadowKvLayer(0u, F_Q4_KV, 41u, &convertUs);
+        assert(okQ4);
+        assert(g.node.buffers[g.kBuf].size.floatType == F_Q4_KV);
+        assert(g.node.buffers[g.vBuf].size.floatType == F_Q4_KV);
+        printf("🔀 promote Q2->Q4 took %u us\n", (unsigned)convertUs);
+
+        std::vector<float> z;
+        for (NnUint pos = 41u; pos <= 60u; pos++)
+            g.runToken(pos);
+        g.readZ(z);
+        kvxRequireClose("kvPromote_Q4_z60", z, golden60, 0.45f);
+
+        const bool okF32 = g.executor->promoteShadowKvLayer(0u, F_32, 61u, &convertUs);
+        assert(okF32);
+        assert(g.node.buffers[g.kBuf].size.floatType == F_32);
+        assert(g.node.buffers[g.vBuf].size.floatType == F_32);
+        printf("🔀 promote Q4->F32 took %u us\n", (unsigned)convertUs);
+
+        for (NnUint pos = 61u; pos <= 63u; pos++)
+            g.runToken(pos);
+        g.readZ(z);
+        // Sealed groups were quantized at Q2 before the promotions, so the
+        // residual error stays at the Q2 level.
+        kvxRequireClose("kvPromote_F32_z63", z, golden63, 0.45f);
+        g.release();
+    }
+
+    {
+        KvMixedNet g;
+        g.build(F_32);
+        g.start();
+        g.fillQ(q);
+        for (NnUint pos = 0; pos <= 40u; pos++)
+            g.runToken(pos);
+
+        const bool ok = g.executor->demotePrimaryKvToShadow(0u, F_Q2_KV);
+        assert(ok);
+        assert(g.node.buffers[g.kBuf].size.floatType == F_Q2_KV);
+        assert(g.node.buffers[g.vBuf].size.floatType == F_Q2_KV);
+
+        std::vector<float> z;
+        g.runToken(30u); // rollback replay after the demotion
+        g.runToken(31u);
+        for (NnUint pos = 32u; pos <= 60u; pos++)
+            g.runToken(pos);
+        g.readZ(z);
+        kvxRequireClose("kvDemote_Q2_z60", z, golden60, 0.45f);
+        g.release();
+    }
+
+    printf("✅ %24s passed\n", "kvPromoteDemote");
+    fflush(stdout);
+}
+
+} // namespace
+
 int main() {
     initQuants();
     testShiftedPpStartRoundTrip();
     testSynchronousShadowKv();
+    testMixedPrecisionKvGraph(F_Q4_KV, 0.08f);
+    testMixedPrecisionKvGraph(F_Q2_KV, 0.40f);
+    testKvRowCrossPrecisionTransfer();
+    testKvPromoteDemote();
 
     NnUint nThreads = 2;
     NnNetConfig netConfig;

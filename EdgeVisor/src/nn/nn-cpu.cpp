@@ -1495,6 +1495,174 @@ void NnCpuDevice::setPartitionPlan(const NnUnevenPartitionPlan *newPlan) {
     }
 }
 
+bool NnCpuDevice::convertKvBufferPair(NnUint kBufferIndex, NnUint vBufferIndex, const NnSize3D &newKSize, const NnSize3D &newVSize, NnUint kvWidth, NnUint kvSlotCount, NnUint filledThrough) {
+    if (nodeConfig == nullptr || kBufferIndex >= nBuffers || vBufferIndex >= nBuffers) return false;
+    const NnSize3D &kOld = nodeConfig->buffers[kBufferIndex].size;
+    const NnSize3D &vOld = nodeConfig->buffers[vBufferIndex].size;
+    const NnFloatType srcType = kOld.floatType;
+    const NnFloatType dstType = newKSize.floatType;
+    if (srcType == dstType) return false;
+    if (vOld.floatType != srcType || newVSize.floatType != dstType) return false;
+    if (kvWidth == 0u || kvSlotCount == 0u || (kvWidth % KV_QUANT_GROUP_SIZE) != 0u) return false;
+
+    const bool srcQuant = isKvQuantFloatType(srcType);
+    const bool dstQuant = isKvQuantFloatType(dstType);
+    // Supported conversions:
+    // - Q2 -> Q4 (in-place quantized re-packing, no FP32 tensor),
+    // - quant -> F_32 (promotion to full precision),
+    // - F_32 -> quant (demotion to a shadow cache).
+    // Q4 -> Q2 is rejected: Q4 codes carry more precision than Q2 targets.
+    if (srcQuant && dstQuant && !(srcType == F_Q2_KV && dstType == F_Q4_KV)) return false;
+
+    const NnUint seqLen = (NnUint)((NnSize)newVSize.y / (NnSize)kvSlotCount);
+    if (seqLen == 0u || (NnSize)seqLen * (NnSize)kvSlotCount != (NnSize)newVSize.y) return false;
+    const NnUint filled = filledThrough < seqLen ? filledThrough : seqLen;
+
+    const NnSize kMetaBytes = kvCacheKMetaBytes();
+    const NnUint group32 = KV_QUANT_GROUP_SIZE;
+
+    NnByte *newK = allocAlignedBuffer(newKSize.nBytes);
+    NnByte *newV = allocAlignedBuffer(newVSize.nBytes);
+    if (newK == nullptr || newV == nullptr) {
+        if (newK != nullptr) releaseAlignedBuffer(newK);
+        if (newV != nullptr) releaseAlignedBuffer(newV);
+        return false;
+    }
+    std::memset(newK, 0, newKSize.nBytes);
+    std::memset(newV, 0, newVSize.nBytes);
+
+    const NnSize q2RowBytes = getBytes(F_Q2_KV, kvWidth);
+    const NnSize q4RowBytes = getBytes(F_Q4_KV, kvWidth);
+
+    for (NnUint slot = 0; slot < kvSlotCount; slot++) {
+        if (srcQuant && dstQuant) {
+            // Q2 -> Q4: per-slot K groups are re-packed group by group and the
+            // FP32 residual window is copied verbatim; V rows are re-packed
+            // block by block. No full FP32 tensor is ever materialized.
+            const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+            const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+            const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+            const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+            const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - kMetaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+            const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - kMetaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+            const NnByte *srcSlot = buffers[kBufferIndex] + (NnSize)slot * srcPerSlot;
+            NnByte *dstSlot = newK + (NnSize)slot * dstPerSlot;
+
+            std::uint32_t sealedSrc;
+            std::memcpy(&sealedSrc, srcSlot, sizeof(sealedSrc));
+            const NnUint nSealedGroups = ((sealedSrc < (std::uint32_t)filled ? sealedSrc : (std::uint32_t)filled) / group32);
+            const NnByte *srcGroups = srcSlot + kMetaBytes;
+            NnByte *dstGroups = dstSlot + kMetaBytes;
+            for (NnUint g = 0; g < nSealedGroups; g++) {
+                convertKGroupQ2ToQ4(
+                    srcGroups + (NnSize)g * srcGroupBytes, kvWidth,
+                    dstGroups + (NnSize)g * dstGroupBytes, kvWidth, kvWidth);
+            }
+            const std::uint32_t sealedDst = (std::uint32_t)(nSealedGroups * group32);
+            std::memcpy(dstSlot, &sealedDst, sizeof(sealedDst));
+
+            const float *srcResidual = (const float *)(srcGroups + (NnSize)srcNGroups * srcGroupBytes);
+            float *dstResidual = (float *)(dstGroups + (NnSize)dstNGroups * dstGroupBytes);
+            std::memcpy(dstResidual, srcResidual, kvCacheKResidualBytes(kvWidth));
+
+            for (NnUint r = 0; r < filled; r++) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                convertQ2KvVToQ4KvV(
+                    (const NnBlockQ2Kv *)(buffers[vBufferIndex] + row * q2RowBytes),
+                    (NnBlockQ4Kv *)(newV + row * q4RowBytes),
+                    kvWidth);
+            }
+        } else if (srcQuant) {
+            // quant -> F_32 promotion: sealed K groups expand into FP32 token
+            // rows group by group; the still-unsealed tail copies from the
+            // FP32 residual window. V rows dequantize row by row.
+            const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+            const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+            const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - kMetaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+            const NnByte *srcSlot = buffers[kBufferIndex] + (NnSize)slot * srcPerSlot;
+            float *dstRows = (float *)(newK + (NnSize)slot * (NnSize)seqLen * (NnSize)kvWidth * sizeof(float));
+
+            std::uint32_t sealedSrc;
+            std::memcpy(&sealedSrc, srcSlot, sizeof(sealedSrc));
+            const NnUint nSealedGroups = ((sealedSrc < (std::uint32_t)filled ? sealedSrc : (std::uint32_t)filled) / group32);
+            const NnByte *srcGroups = srcSlot + kMetaBytes;
+            for (NnUint g = 0; g < nSealedGroups; g++) {
+                convertKGroupKvToF32(
+                    srcType,
+                    srcGroups + (NnSize)g * srcGroupBytes,
+                    kvWidth,
+                    dstRows + (NnSize)(g * group32) * (NnSize)kvWidth,
+                    kvWidth,
+                    kvWidth,
+                    group32);
+            }
+            const float *srcResidual = (const float *)(srcGroups + (NnSize)srcNGroups * srcGroupBytes);
+            for (NnUint r = nSealedGroups * group32; r < filled; r++) {
+                std::memcpy(dstRows + (NnSize)r * (NnSize)kvWidth,
+                    srcResidual + (NnSize)(r % group32) * (NnSize)kvWidth,
+                    (NnSize)kvWidth * sizeof(float));
+            }
+
+            for (NnUint r = 0; r < filled; r++) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                const NnByte *srcRowBlocks = buffers[vBufferIndex] + row * getBytes(srcType, kvWidth);
+                float *dstRow = (float *)(newV + (NnSize)row * (NnSize)kvWidth * sizeof(float));
+                if (srcType == F_Q4_KV)
+                    dequantizeQ4KvVToF32((const NnBlockQ4Kv *)srcRowBlocks, dstRow, kvWidth, 1u, 0u);
+                else
+                    dequantizeQ2KvVToF32((const NnBlockQ2Kv *)srcRowBlocks, dstRow, kvWidth, 1u, 0u);
+            }
+        } else {
+            // F_32 -> quant demotion: full K groups seal straight from the FP32
+            // rows, the remaining tail is copied into the new FP32 residual
+            // window (zeroed rows stay zero), and V rows quantize row by row.
+            const NnUint nFullGroups = filled / group32;
+            const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+            const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+            const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - kMetaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+            const float *srcRows = (const float *)(buffers[kBufferIndex] + (NnSize)slot * (NnSize)seqLen * (NnSize)kvWidth * sizeof(float));
+            NnByte *dstSlot = newK + (NnSize)slot * dstPerSlot;
+            NnByte *dstGroups = dstSlot + kMetaBytes;
+
+            for (NnUint g = 0; g < nFullGroups; g++) {
+                NnByte *groupPtr = dstGroups + (NnSize)g * dstGroupBytes;
+                if (dstType == F_Q4_KV)
+                    sealKGroupF32ToQ4Kv(srcRows + (NnSize)(g * group32) * (NnSize)kvWidth, kvWidth, groupPtr, kvWidth, 0u, kvWidth);
+                else
+                    sealKGroupF32ToQ2Kv(srcRows + (NnSize)(g * group32) * (NnSize)kvWidth, kvWidth, groupPtr, kvWidth, 0u, kvWidth);
+            }
+            const std::uint32_t sealedDst = (std::uint32_t)(nFullGroups * group32);
+            std::memcpy(dstSlot, &sealedDst, sizeof(sealedDst));
+
+            float *dstResidual = (float *)(dstGroups + (NnSize)dstNGroups * dstGroupBytes);
+            for (NnUint r = nFullGroups * group32; r < filled; r++) {
+                std::memcpy(dstResidual + (NnSize)(r % group32) * (NnSize)kvWidth,
+                    srcRows + (NnSize)r * (NnSize)kvWidth,
+                    (NnSize)kvWidth * sizeof(float));
+            }
+
+            for (NnUint r = 0; r < filled; r++) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                const float *srcRow = (const float *)(buffers[vBufferIndex] + (NnSize)row * (NnSize)kvWidth * sizeof(float));
+                NnByte *dstRowBlocks = newV + row * getBytes(dstType, kvWidth);
+                if (dstType == F_Q4_KV)
+                    quantizeF32ToQ4KvV(srcRow, (NnBlockQ4Kv *)dstRowBlocks, kvWidth, 1u, 0u);
+                else
+                    quantizeF32ToQ2KvV(srcRow, (NnBlockQ2Kv *)dstRowBlocks, kvWidth, 1u, 0u);
+            }
+        }
+    }
+
+    releaseAlignedBuffer(buffers[kBufferIndex]);
+    releaseAlignedBuffer(buffers[vBufferIndex]);
+    buffers[kBufferIndex] = newK;
+    buffers[vBufferIndex] = newV;
+    nodeConfig->buffers[kBufferIndex].size = newKSize;
+    nodeConfig->buffers[vBufferIndex].size = newVSize;
+    planEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return true;
+}
+
 NnUint NnCpuDevice::maxNThreads() {
     return std::thread::hardware_concurrency();
 }
@@ -1536,10 +1704,36 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         }
         // [Patch End]
 
-        NnOpQuantType opQuant = getOpQuantType(
-            inputSize.floatType,
-            opConfig->weightSize.floatType,
-            outputSize.floatType);
+        NnOpQuantType opQuant;
+        if (opConfig->code == OP_MULTIHEAD_ATT && nodeConfig != nullptr) {
+            // KIVI-style quantized KV cache: the cache element types decide the
+            // attention kernel (they ride in the middle quant slot). K and V
+            // must always share the same precision.
+            const auto *attCfg = (const NnMultiHeadAttOpConfig *)opConfig->config;
+            const NnFloatType keyCacheType = nodeConfig->buffers[attCfg->keyCacheBufferIndex].size.floatType;
+            const NnFloatType valueCacheType = nodeConfig->buffers[attCfg->valueCacheBufferIndex].size.floatType;
+            ASSERT_EQ(keyCacheType, valueCacheType);
+            opQuant = getOpQuantType(
+                inputSize.floatType,
+                keyCacheType,
+                outputSize.floatType);
+        } else {
+            opQuant = getOpQuantType(
+                inputSize.floatType,
+                opConfig->weightSize.floatType,
+                outputSize.floatType);
+        }
+        if (opConfig->code == OP_SHIFT && nodeConfig != nullptr &&
+            isKvQuantFloatType(outputSize.floatType) &&
+            opConfig->output.source == SRC_BUFFER) {
+            // Quantized K caches encode the per-slot byte stride in
+            // kvSlotStride; derive it from the buffer geometry so it always
+            // matches the cache the op actually writes (conversions such as
+            // Q2 -> Q4 change the per-slot layout size).
+            auto *shiftCfgSync = (NnShiftOpCodeConfig *)opConfig->config;
+            if (shiftCfgSync->kvRole == (NnUint)KV_ROLE_K)
+                shiftCfgSync->kvSlotStride = (NnUint)nodeConfig->buffers[opConfig->output.pointerIndex].size.x;
+        }
 #if DEBUG_CPU_OP_QUANTS
             printf("%20s %2d: %s\n", opConfig->name, opConfig->index, opQuantTypeToString(opQuant));
 #endif
@@ -3495,6 +3689,35 @@ void NnCpuDeviceSegment::refreshPointers() {
         std::memcpy(opContext->output, outputsPtr.data(), outputsPtr.size() * sizeof(NnByte *));
         opContext->inputSize = inputSize;
         opContext->outputSize = outputSize;
+
+        // Mixed-precision KV cache: re-resolve the quant type and kernel after
+        // buffer conversions (e.g. a shadow KV layer promoted from Q2 to Q4 or
+        // F32, or a primary cache demoted back to Q2), so a segment never keeps
+        // calling the kernel of the previous precision.
+        if (opContext->opCode == OP_MULTIHEAD_ATT || opContext->opCode == OP_SHIFT) {
+            NnOpQuantType kvOpQuant;
+            if (opContext->opCode == OP_MULTIHEAD_ATT) {
+                const auto *attCfg = (const NnMultiHeadAttOpConfig *)opConfig->config;
+                const NnFloatType keyCacheType = opContext->bufferConfigs[attCfg->keyCacheBufferIndex].size.floatType;
+                const NnFloatType valueCacheType = opContext->bufferConfigs[attCfg->valueCacheBufferIndex].size.floatType;
+                ASSERT_EQ(keyCacheType, valueCacheType);
+                kvOpQuant = getOpQuantType(inputSize.floatType, keyCacheType, outputSize.floatType);
+            } else {
+                kvOpQuant = getOpQuantType(inputSize.floatType, opConfig->weightSize.floatType, outputSize.floatType);
+            }
+            // Quantized K caches encode the per-slot byte stride in
+            // kvSlotStride; re-derive it after buffer conversions.
+            if (opContext->opCode == OP_SHIFT &&
+                isKvQuantFloatType(outputSize.floatType) &&
+                opConfig->output.source == SRC_BUFFER) {
+                auto *shiftCfgSync = (NnShiftOpCodeConfig *)opConfig->config;
+                if (shiftCfgSync->kvRole == (NnUint)KV_ROLE_K)
+                    shiftCfgSync->kvSlotStride = (NnUint)opContext->bufferConfigs[opConfig->output.pointerIndex].size.x;
+            }
+            NnCpuOpForward refreshedForward = getCpuOpForward(opContext->opCode, kvOpQuant);
+            if (refreshedForward != nullptr)
+                opForward[opIndex] = refreshedForward;
+        }
 
         // Refresh KV-related op configs for online repartition (CPU-only).
         // We only touch configs when plan data is available.
