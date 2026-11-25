@@ -1,0 +1,239 @@
+#version 450
+
+// OP_SHIFT F32 -> F_Q4_KV (4-bit KIVI-style KV cache quantization).
+//
+// KV_ROLE_V (see NnShiftOpCodeConfig): one workgroup quantizes one 32-channel
+// block of one token row with an asymmetric min/max scale (fp16 d + fp16 m).
+// KV_ROLE_K: one workgroup owns one 32-channel block and walks the batch
+// serially, keeping the seal cursor in a register so a multi-token prefill
+// never has to re-read the shared group image it is writing.
+//
+// All storage buffers are exposed as 32-bit uint arrays: every quantized field
+// offset used here is 4-byte aligned (a K group is
+// [d: u16 x W][m: u16 x W][qs: u32 x nWords x W] and a V block is
+// [d: u16][m: u16][qs]), so no 8/16-bit storage extension is required.
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+#define KV_BITS 4
+#define KV_QMAX 15.0
+#define KV_CODES_PER_WORD 8
+#define KV_WORDS 4
+#define KV_BLOCK_U32 5
+#define KV_MASK 0xFu
+#define KV_TOKEN_WORD_SHIFT 3
+
+layout(constant_id = 0) const uint N_BATCHES = 32;
+layout(constant_id = 1) const uint KV_WIDTH = 32;
+// Sealed 32-token groups per K slot. 0 selects the V (per-token block) path.
+layout(constant_id = 2) const uint K_N_GROUPS = 0;
+// Per-slot byte extent of the K cache. Unused by the V path.
+layout(constant_id = 3) const uint K_PER_SLOT_BYTES = 0;
+
+struct BatchInfo {
+    uint inputOffset;
+    uint inputSizeX;
+    uint outputOffset;
+    uint outputSizeX;
+};
+
+layout(binding = 0) readonly buffer inputBuffer { float x[]; };
+layout(binding = 1) buffer outputBuffer { uint y[]; };
+layout(binding = 2) readonly uniform batchInfosBuffer { BatchInfo infos[N_BATCHES]; };
+layout(binding = 3) readonly uniform configBuffer {
+    uint indexPipeIndex;
+    uint dstColStart;
+    uint dstRowStride;
+    uint dstColStartUnit;
+    uint slotPipeIndex;
+    uint kvSlotStride;
+    uint kvRole;
+};
+layout(binding = 4) readonly buffer indexBuffer { float indexes[]; };
+layout(binding = 5) readonly buffer slotBuffer { float slots[]; };
+// Per-batch K seal cursor (tokens already folded into the group image) as it
+// stands before that batch entry runs. The host replays the same rule, so no
+// workgroup ever has to read the cursor another workgroup is writing.
+layout(binding = 6) readonly buffer kvCursorBuffer { uint cursorBefore[]; };
+
+shared float sMin[32];
+shared float sMax[32];
+shared uint sCodes[32];
+shared uint sHalfD[32];
+shared uint sHalfM[32];
+
+uint halfBits(const float v) {
+    return packHalf2x16(vec2(v, 0.0f)) & 0xFFFFu;
+}
+
+// fp16 round-trip, matching convertF32ToF16Impl()/CONVERT_F16_TO_F32 on the host.
+float halfRound(const float v) {
+    return unpackHalf2x16(packHalf2x16(vec2(v, 0.0f))).x;
+}
+
+// Asymmetric min/max quantization of one 32-element group, bit-identical to
+// quantizeKvCodes() in nn-quants.cpp.
+void quantizeGroup(const float vmin, const float vmax, out float dVal, out float mVal) {
+    dVal = 0.0f;
+    mVal = vmin;
+    if (vmax - vmin >= 1e-8f) {
+        mVal = halfRound(vmin);
+        dVal = halfRound((vmax - mVal) / KV_QMAX);
+    }
+}
+
+// floor(v + 0.5) reproduces roundf() in the non-negative domain and is
+// deterministic on every Vulkan implementation (round() may round 0.5 either
+// way); the clamp covers the slightly negative values that appear when the
+// fp16-rounded min sits above the element.
+uint quantizeCode(const float v, const float dVal, const float mVal) {
+    if (dVal <= 0.0f) return 0u;
+    const float q = clamp(floor((v - mVal) / dVal + 0.5f), 0.0f, KV_QMAX);
+    return uint(q) & KV_MASK;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint blockCol = gl_WorkGroupID.x;
+    const uint colStart = (dstRowStride == 0u) ? 0u : dstColStart;
+
+    if (K_N_GROUPS == 0u || kvRole == 2u) {
+        // -------- V path: [slot * kvSlotStride + pos] rows of 4-bit blocks --------
+        const uint b = gl_WorkGroupID.y;
+        const uint pos = uint(indexes[b]);
+        const uint slot = (kvSlotStride == 0u) ? 0u : uint(slots[b]);
+        const uint row = slot * kvSlotStride + pos;
+        const uint rowU32 = (KV_WIDTH >> 5u) * KV_BLOCK_U32;
+        const uint blockU32 = row * rowU32 + ((colStart >> 5u) + blockCol) * KV_BLOCK_U32;
+
+        const float v = x[infos[b].inputOffset + blockCol * 32u + tid];
+
+        sMin[tid] = v;
+        sMax[tid] = v;
+        barrier();
+        for (uint step = 16u; step > 0u; step >>= 1u) {
+            if (tid < step) {
+                sMin[tid] = min(sMin[tid], sMin[tid + step]);
+                sMax[tid] = max(sMax[tid], sMax[tid + step]);
+            }
+            barrier();
+        }
+
+        float dVal;
+        float mVal;
+        quantizeGroup(sMin[0], sMax[0], dVal, mVal);
+        sCodes[tid] = quantizeCode(v, dVal, mVal);
+        barrier();
+
+        if (tid == 0u) {
+            // Little-endian {uint16_t d; uint16_t m;} -> low half d, high half m.
+            y[blockU32] = packHalf2x16(vec2(dVal, mVal));
+        }
+        if (tid < KV_WORDS) {
+            uint word = 0u;
+            for (uint i = 0u; i < KV_CODES_PER_WORD; i++) {
+                word |= (sCodes[tid * KV_CODES_PER_WORD + i] & KV_MASK) << (i * KV_BITS);
+            }
+            y[blockU32 + 1u + tid] = word;
+        }
+        return;
+    }
+
+    // -------- K path: per-channel sealed groups + FP32 residual ring --------
+    const uint ch = colStart + blockCol * 32u + tid;
+    const uint perSlotU32 = K_PER_SLOT_BYTES >> 2u;
+    const uint groupU32 = KV_WIDTH * KV_BLOCK_U32;
+    const uint residualBase = 16u + K_N_GROUPS * groupU32; // 64-byte meta header
+
+    // One lane publishes the seal cursor of the slot it is leaving; the value is
+    // identical in every workgroup, so no ordering between them is required.
+    const bool cursorLane = (blockCol == 0u && tid == 0u);
+    // The live batch count rides in the cursor buffer's tail slot, which keeps
+    // the shader free of push constants.
+    const uint activeBatchSize = cursorBefore[N_BATCHES];
+
+    uint curSlot = 0xFFFFFFFFu;
+    uint curSlotBase = 0u;
+    uint curSealed = 0u;
+    for (uint b = 0u; b < activeBatchSize; b++) {
+        const uint pos = uint(indexes[b]);
+        const uint slot = (kvSlotStride == 0u) ? 0u : uint(slots[b]);
+        const uint slotBase = slot * perSlotU32;
+        if (slot != curSlot) {
+            if (cursorLane && curSlot != 0xFFFFFFFFu) y[curSlotBase] = curSealed;
+            curSlot = slot;
+            curSlotBase = slotBase;
+            curSealed = cursorBefore[b];
+        }
+        const uint g = pos >> 5u;
+        if (g >= K_N_GROUPS) continue;
+        const uint groupBase = slotBase + 16u + g * groupU32;
+
+        if (pos < curSealed) {
+            // Rollback / replay: unseal the owning group back into the residual
+            // ring and rewind the cursor so the group is re-sealed later.
+            const vec2 dm = unpackHalf2x16(y[groupBase + (ch >> 1u)]);
+            const vec2 mm = unpackHalf2x16(y[groupBase + (KV_WIDTH >> 1u) + (ch >> 1u)]);
+            const float dVal = ((ch & 1u) == 0u) ? dm.x : dm.y;
+            const float mVal = ((ch & 1u) == 0u) ? mm.x : mm.y;
+            for (uint t = 0u; t < 32u; t++) {
+                const uint w = t >> KV_TOKEN_WORD_SHIFT;
+                const uint shift = (t & (KV_CODES_PER_WORD - 1u)) * KV_BITS;
+                const uint word = y[groupBase + KV_WIDTH + w * KV_WIDTH + ch];
+                const uint code = (word >> shift) & KV_MASK;
+                y[slotBase + residualBase + t * KV_WIDTH + ch] =
+                    floatBitsToUint(mVal + float(code) * dVal);
+            }
+            curSealed = g * 32u;
+        }
+
+        y[slotBase + residualBase + (pos & 31u) * KV_WIDTH + ch] =
+            floatBitsToUint(x[infos[b].inputOffset + blockCol * 32u + tid]);
+
+        if ((pos & 31u) == 31u) {
+            // Seal: this thread owns exactly one channel column, so the 32
+            // residual rows it reads were all written by this thread.
+            const uint residualSlot = slotBase + residualBase + ch;
+            float vmin = uintBitsToFloat(y[residualSlot]);
+            float vmax = vmin;
+            for (uint t = 1u; t < 32u; t++) {
+                const float r = uintBitsToFloat(y[residualSlot + t * KV_WIDTH]);
+                vmin = min(vmin, r);
+                vmax = max(vmax, r);
+            }
+            float dVal;
+            float mVal;
+            quantizeGroup(vmin, vmax, dVal, mVal);
+
+            uint words[KV_WORDS];
+            for (uint w = 0u; w < KV_WORDS; w++) {
+                uint word = 0u;
+                for (uint i = 0u; i < KV_CODES_PER_WORD; i++) {
+                    const uint t = w * KV_CODES_PER_WORD + i;
+                    const float r = uintBitsToFloat(y[residualSlot + t * KV_WIDTH]);
+                    word |= quantizeCode(r, dVal, mVal) << (i * KV_BITS);
+                }
+                words[w] = word;
+            }
+
+            sHalfD[tid] = halfBits(dVal);
+            sHalfM[tid] = halfBits(mVal);
+            barrier();
+            if ((tid & 1u) == 0u) {
+                // Even channels pack (d[ch], d[ch+1]) and (m[ch], m[ch+1]) into
+                // one 32-bit word each; colStart and the block base are both
+                // multiples of 32, so ch / ch+1 always form an aligned pair.
+                y[groupBase + (ch >> 1u)] = sHalfD[tid] | (sHalfD[tid + 1u] << 16u);
+                y[groupBase + (KV_WIDTH >> 1u) + (ch >> 1u)] = sHalfM[tid] | (sHalfM[tid + 1u] << 16u);
+            }
+            for (uint w = 0u; w < KV_WORDS; w++) {
+                y[groupBase + KV_WIDTH + w * KV_WIDTH + ch] = words[w];
+            }
+            barrier();
+            curSealed = (g + 1u) * 32u;
+        }
+    }
+    if (blockCol == 0u && tid == 0u) {
+        y[curSlotBase] = curSealed;
+    }
+}

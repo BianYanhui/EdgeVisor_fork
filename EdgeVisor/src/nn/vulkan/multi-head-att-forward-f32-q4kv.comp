@@ -1,0 +1,194 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// OP_MULTIHEAD_ATT F32 x F_Q4_KV x F32 (4-bit KIVI-style KV cache).
+//
+// Sealed K groups are dequantized straight from their SoA image while the still
+// open tail of the current group reads the FP32 residual ring, so no full
+// [seqLen, kvDim] FP32 copy of either cache is ever materialized. The value
+// pass dequantizes one 32-channel block of the V cache per token, right when
+// that token's weight is applied.
+//
+// The score / softmax / value skeleton mirrors multi-head-att-forward-f32-f32,
+// which keeps the reduction order identical to the FP32 path.
+//
+// All storage buffers are exposed as 32-bit uint arrays; see
+// shift-forward-f32-#{SUFFIX}#.comp for the alignment argument.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define KV_BITS 4
+#define KV_CODES_PER_WORD 8
+#define KV_BLOCK_U32 5
+#define KV_MASK 0xFu
+#define KV_TOKEN_WORD_SHIFT 3
+#define N_THREADS 256u
+
+layout(constant_id = 0) const uint N_BATCHES = 32;
+layout(constant_id = 1) const uint KV_WIDTH = 32;
+layout(constant_id = 2) const uint K_N_GROUPS = 1;
+layout(constant_id = 3) const uint K_PER_SLOT_BYTES = 64;
+layout(constant_id = 4) const uint V_ROWS_PER_SLOT = 1;
+layout(constant_id = 5) const uint V_ROW_BYTES = 20;
+
+struct BatchInfo {
+    uint inputOffset;
+    uint inputSizeX;
+    uint outputOffset;
+    uint outputSizeX;
+};
+
+layout(binding = 0) readonly buffer inputBuffer { float x[]; };
+layout(binding = 1) buffer outputBuffer { uint y[]; };
+layout(binding = 2) readonly uniform batchInfosBuffer { BatchInfo infos[N_BATCHES]; };
+layout(binding = 3) readonly uniform configBuffer {
+    uint nHeads;
+    uint nHeads0;
+    uint nKvHeads;
+    uint headDim;
+    uint seqLen;
+    uint qSliceD0;
+    uint kvDim0;
+    uint qStart;
+    uint qStride;
+    uint kvStart;
+    uint kvStride;
+    uint positionPipeIndex;
+    uint queryBufferIndex;
+    uint keyCacheBufferIndex;
+    uint valueCacheBufferIndex;
+    uint attBufferIndex;
+    uint slotPipeIndex;
+    uint kvSlotStride;
+};
+layout(binding = 4) readonly buffer positionsBuffer { float positions[]; };
+layout(binding = 5) readonly buffer queryBuffer { float query[]; };
+layout(binding = 6) readonly buffer keyCacheBuffer { uint keyCache[]; };
+layout(binding = 7) readonly buffer valueCacheBuffer { uint valueCache[]; };
+layout(binding = 8) buffer attBufferBuffer { float att[]; };
+layout(binding = 9) readonly buffer slotBuffer { float slots[]; };
+
+shared uint sharedPosition;
+shared float sharedMaxScore;
+shared float temp[N_THREADS];
+
+float halfLowToFloat(const uint word) {
+    return unpackHalf2x16(word).x;
+}
+
+float halfHighToFloat(const uint word) {
+    return unpackHalf2x16(word).y;
+}
+
+void main() {
+    const uint threadIndex = gl_LocalInvocationID.x;
+    const uint h = gl_WorkGroupID.x;
+    const uint b = gl_WorkGroupID.y;
+
+    if (threadIndex == 0u) sharedPosition = uint(positions[b]);
+    barrier();
+
+    const uint position = sharedPosition;
+    const uint kvMul = nHeads / nKvHeads;
+    const uint qHeadStart = qStart / headDim;
+    const uint kvHeadStart = kvStart / headDim;
+    const uint globalQHead = qHeadStart + h;
+    const uint localKvHead = globalQHead / kvMul - kvHeadStart;
+    const float invHeadDimRoot = 1.0f / sqrt(float(headDim));
+
+    const uint slot = (kvSlotStride == 0u) ? 0u : uint(slots[b]);
+    const uint attOffset = b * nHeads0 * seqLen + h * seqLen;
+    const uint qOffset = b * qStride + qStart + h * headDim;
+    const uint kvOffset = kvStart + localKvHead * headDim;
+    const uint yOffset = infos[b].outputOffset + h * headDim;
+
+    const uint kSlotBase = slot * (K_PER_SLOT_BYTES >> 2u);
+    const uint groupU32 = KV_WIDTH * KV_BLOCK_U32;
+    const uint residualBase = kSlotBase + 16u + K_N_GROUPS * groupU32;
+    const uint vRowU32 = V_ROW_BYTES >> 2u;
+    const uint vSlotBase = slot * V_ROWS_PER_SLOT * vRowU32;
+
+    // Tokens whose owning group is already sealed: those read the quantized SoA
+    // image, everything after them comes from the FP32 residual ring.
+    const uint sealedMeta = keyCache[kSlotBase];
+    const uint sealedTokens = min(((position + 1u) >> 5u) << 5u, sealedMeta);
+    const uint nSealedGroups = sealedTokens >> 5u;
+
+    // ---- scores -------------------------------------------------------------
+    float ms = -1e10f;
+    for (uint p = threadIndex; p <= position; p += N_THREADS) {
+        float score = 0.0f;
+        if (p < sealedTokens) {
+            // Sealed group g: dequantize this token's 32-bit code word per
+            // channel. Code w covers tokens [w * CODES_PER_WORD, +CODES_PER_WORD).
+            const uint g = p >> 5u;
+            const uint tInGroup = p & 31u;
+            const uint groupBase = kSlotBase + 16u + g * groupU32;
+            const uint wordIndex = groupBase + KV_WIDTH + (tInGroup >> KV_TOKEN_WORD_SHIFT) * KV_WIDTH;
+            const uint bitShift = (tInGroup & (KV_CODES_PER_WORD - 1u)) * KV_BITS;
+            for (uint c = 0u; c < headDim; c++) {
+                const uint channel = kvOffset + c;
+                // d/m are fp16 per channel, packed two to a 32-bit word; the
+                // low half is the even channel, the high half the odd one.
+                const uint dmWord = keyCache[groupBase + (channel >> 1u)];
+                const uint mmWord = keyCache[groupBase + (KV_WIDTH >> 1u) + (channel >> 1u)];
+                const float dVal = halfLowToFloat(dmWord) + float(channel & 1u) * (halfHighToFloat(dmWord) - halfLowToFloat(dmWord));
+                const float mVal = halfLowToFloat(mmWord) + float(channel & 1u) * (halfHighToFloat(mmWord) - halfLowToFloat(mmWord));
+                const uint codeWord = keyCache[wordIndex + channel];
+                const float code = float((codeWord >> bitShift) & KV_MASK);
+                score += query[qOffset + c] * (mVal + code * dVal);
+            }
+        } else {
+            const uint rowBase = residualBase + (p & 31u) * KV_WIDTH + kvOffset;
+            for (uint c = 0u; c < headDim; c++)
+                score += query[qOffset + c] * uintBitsToFloat(keyCache[rowBase + c]);
+        }
+        score *= invHeadDimRoot;
+        ms = max(ms, score);
+        att[attOffset + p] = score;
+    }
+
+    temp[threadIndex] = ms;
+    barrier();
+    [[unroll]] for (uint i = N_THREADS / 2u; i > 0u; i >>= 1u) {
+        if (threadIndex < i)
+            temp[threadIndex] = max(temp[threadIndex], temp[threadIndex + i]);
+        barrier();
+    }
+    if (threadIndex == 0u) sharedMaxScore = temp[0];
+    barrier();
+    const float maxScore = sharedMaxScore;
+
+    float s = 0.0f;
+    for (uint p = threadIndex; p <= position; p += N_THREADS) {
+        const float v = exp(att[attOffset + p] - maxScore);
+        att[attOffset + p] = v;
+        s += v;
+    }
+    temp[threadIndex] = s;
+    barrier();
+    [[unroll]] for (uint i = N_THREADS / 2u; i > 0u; i >>= 1u) {
+        if (threadIndex < i)
+            temp[threadIndex] += temp[threadIndex + i];
+        barrier();
+    }
+    const float yScale = 1.0f / temp[0];
+
+    // ---- weighted value sum -------------------------------------------------
+    for (uint i = threadIndex; i < headDim; i += N_THREADS) {
+        const uint channel = kvOffset + i;
+        const uint blockU32 = channel >> 5u;
+        const uint inBlock = channel & 31u;
+        const uint w = inBlock >> KV_TOKEN_WORD_SHIFT;
+        const uint shift = (inBlock & (KV_CODES_PER_WORD - 1u)) * KV_BITS;
+        float sum = 0.0f;
+        for (uint p = 0u; p <= position; p++) {
+            const uint blk = vSlotBase + p * vRowU32 + blockU32 * KV_BLOCK_U32;
+            const uint dm = valueCache[blk];
+            const uint code = (valueCache[blk + 1u + w] >> shift) & KV_MASK;
+            sum += att[attOffset + p] * (halfHighToFloat(dm) + float(code) * halfLowToFloat(dm));
+        }
+        y[yOffset + i] = floatBitsToUint(sum * yScale);
+    }
+}

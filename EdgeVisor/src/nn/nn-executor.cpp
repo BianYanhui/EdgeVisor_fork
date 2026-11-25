@@ -2183,6 +2183,7 @@ static bool convertExecutorKvBuffers(
                 ? (NnUint)((NnSize)vOld.y / (NnSize)cfg->seqLen)
                 : 1u;
             const NnUint seqLen = cfg->seqLen;
+            if (seqLen == 0u || kvWidth == 0u) continue;
             NnSize3D newKSize;
             NnSize3D newVSize;
             if (targetKvType == F_32) {
@@ -2201,6 +2202,30 @@ static bool convertExecutorKvBuffers(
             if (!ok) continue;
             convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
             convertedAny = true;
+
+            // The KV shift ops in this segment still carry the per-slot stride
+            // of the previous precision. A quantized K cache encodes its slot
+            // extent in bytes, while a quantized V cache counts token rows and
+            // F_32 caches keep the plain element stride, so the value has to be
+            // re-derived from the new geometry. Backend refreshPointers() only
+            // re-derives the quantized K case, so F_32 has to be set here.
+            const bool quantTarget = isKvQuantFloatType(targetKvType);
+            for (NnUint j = 0; j < seg->nOps; ++j) {
+                const NnOpConfig &shiftOp = seg->ops[j];
+                if (shiftOp.code != OP_SHIFT || shiftOp.config == nullptr) continue;
+                if (shiftOp.output.source != SRC_BUFFER) continue;
+                auto *shiftCfg = (NnShiftOpCodeConfig *)shiftOp.config;
+                if (shiftCfg->kvSlotStride == 0u && kvSlotCount <= 1u) continue;
+                const bool pointsToK = shiftOp.output.pointerIndex == kBuf;
+                const bool pointsToV = shiftOp.output.pointerIndex == vBuf;
+                const bool isK = pointsToK || (!pointsToV && shiftCfg->kvRole == (NnUint)KV_ROLE_K);
+                const bool isV = pointsToV || (!pointsToK && shiftCfg->kvRole == (NnUint)KV_ROLE_V);
+                if (isK)
+                    shiftCfg->kvSlotStride = quantTarget ? (NnUint)newKSize.x : (seqLen * kvWidth);
+                else if (isV)
+                    shiftCfg->kvSlotStride = quantTarget ? seqLen : (seqLen * kvWidth);
+            }
+
             std::printf("🔀 [kv-convert] node=%u seg=%u layer=%u %s -> %s kvWidth=%u slots=%u filled=%u us=%llu\n",
                 (unsigned)nodeConfig->nodeIndex,
                 (unsigned)s,
