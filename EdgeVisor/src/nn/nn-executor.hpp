@@ -273,6 +273,11 @@ private:
     std::vector<NnUint> bubbleShadowStepIndices;
     // Exclusive end position whose shadow KV has been written, per layer.
     std::vector<NnUint> shadowFilledThrough_;
+    // Mixed-precision conversion accounting, accumulated by
+    // promoteShadowKvLayer / demotePrimaryKvToShadow so a run can report what
+    // the takeover conversions actually cost.
+    unsigned long long kvConvertUsTotal_;
+    NnUint kvConvertCount_;
     std::vector<NnByte> segmentSyncProfileKinds;
     // Single-device pipe residency. Non-null only when this node has exactly one
     // device entry and it covers every segment, so one device owns the whole
@@ -359,6 +364,11 @@ public:
     // a quantized shadow precision (e.g. F32 or Q4 down to Q2) in place and
     // refreshes segment pointers. Used by rollback / rejoin paths.
     bool demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKvType);
+    // Total microseconds spent converting KV caches and how many conversions
+    // ran. Both stay zero unless a takeover promoted or demoted a layer.
+    unsigned long long kvConvertUsTotal() const { return kvConvertUsTotal_; }
+    NnUint kvConvertCount() const { return kvConvertCount_; }
+    NnUint nodeIndex() const { return nodeConfig != nullptr ? nodeConfig->nodeIndex : 0u; }
     NnUint getTotalTime(NnExecutorStepType type);
 };
 

@@ -332,6 +332,40 @@ static float convertNormEpsilon(int value) {
     throw std::runtime_error("Unsupported norm epsilon");
 }
 
+// --kv-float-type / --shadow-kv-type value parsing, shared with the
+// environment forms (EDGEVISOR_KV_FLOAT_TYPE / EDGEVISOR_SHADOW_KV_TYPE).
+// `shadow` selects the Q2 alias set; the primary cache never quantizes to Q2
+// because it is the precision a takeover promotes *to*.
+NnFloatType parseKvFloatTypeValue(const char *text, bool shadow) {
+    if (text == nullptr) throw std::runtime_error("Missing KV float type");
+    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) return F_32;
+    if (std::strcmp(text, "q4") == 0 || std::strcmp(text, "q4_kv") == 0) {
+        if (shadow)
+            throw std::runtime_error("Shadow KV type only supports f32 or q2 (got " + std::string(text) + ")");
+        return F_Q4_KV;
+    }
+    if (std::strcmp(text, "q2") == 0 || std::strcmp(text, "q2_kv") == 0) {
+        if (!shadow)
+            throw std::runtime_error("Primary KV type only supports f32 or q4 (got " + std::string(text) + ")");
+        return F_Q2_KV;
+    }
+    throw std::runtime_error(std::string(shadow ? "Invalid shadow KV type: " : "Invalid KV float type: ") + text);
+}
+
+// Environment form used by loadLlmHeader. An unparsable value would silently
+// build a different graph than the one the run asked for, so a header load
+// fails loudly unless `tolerateInvalid` is set (the CLI reports it instead).
+static NnFloatType parseKvFloatTypeEnv(const char *text, NnFloatType fallback, bool shadow) {
+    try {
+        return parseKvFloatTypeValue(text, shadow);
+    } catch (const std::exception &) {
+        throw std::runtime_error(std::string(shadow ? "EDGEVISOR_SHADOW_KV_TYPE" : "EDGEVISOR_KV_FLOAT_TYPE")
+            + " must be one of " + (shadow ? "f32, fp32, q2, q2_kv" : "f32, fp32, q4, q4_kv")
+            + " (got " + text + ")");
+    }
+    return fallback;
+}
+
 static NnSize calculateLayerBytes(LlmHeader* h, NnSize3D moeGateSize, NnSize3D rmsNormSize, NnSize3D qkRmsNormSize) {
     NnSize bytes = 0;
     // Q, K, V, WO
@@ -369,6 +403,8 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
     header.ropeScalingFactor = 1.0f;
     header.normEpsilon = 1e-5f;
     header.moeHiddenDim = 0u;
+    header.kvFloatType = F_32;
+    header.shadowKvType = F_32;
 
     std::unique_ptr<FILE, int(*)(FILE *)> fdPtr(fopen(path, "rb"), fclose);
     FILE *fd = fdPtr.get();
@@ -438,7 +474,46 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
 
     if (header.archType == QWEN3 || header.archType == QWEN3_MOE)
         header.ropeType = ROPE_FALCON;
+
+    // Mixed-precision KV from the environment. The CLI overrides these after
+    // loading; a caller that only has a header (worker temp net, probes) still
+    // builds the graph the root asked for.
+    if (const char *kvEnv = std::getenv("EDGEVISOR_KV_FLOAT_TYPE")) {
+        if (kvEnv[0] != '\0') header.kvFloatType = parseKvFloatTypeEnv(kvEnv, F_32, false);
+    }
+    if (const char *shadowEnv = std::getenv("EDGEVISOR_SHADOW_KV_TYPE")) {
+        if (shadowEnv[0] != '\0') header.shadowKvType = parseKvFloatTypeEnv(shadowEnv, F_32, true);
+    }
     return header;
+}
+
+void makeKvCacheSizes(
+    NnFloatType kvType,
+    NnUint kvSlotCount,
+    NnUint seqLen,
+    NnUint kvWidth,
+    NnSize3D *outKSize,
+    NnSize3D *outVSize,
+    NnUint *outKSlotStride,
+    NnUint *outVSlotStride) {
+    const NnUint slots = std::max<NnUint>(1u, kvSlotCount);
+    if (isKvQuantFloatType(kvType)) {
+        // Quantized K is a per-slot byte blob, so its shift stride is bytes per
+        // slot; V stays a token-row matrix whose per-slot stride is seqLen.
+        const NnSize3D kSize = sizeKvCacheK(kvType, slots, seqLen, kvWidth);
+        const NnSize3D vSize = sizeKvCacheV(kvType, slots, seqLen, kvWidth);
+        if (outKSize != nullptr) *outKSize = kSize;
+        if (outVSize != nullptr) *outVSize = vSize;
+        if (outKSlotStride != nullptr) *outKSlotStride = (NnUint)kSize.x;
+        if (outVSlotStride != nullptr) *outVSlotStride = seqLen;
+        return;
+    }
+    const NnSize3D kSize = size2D(kvType, seqLen * slots, kvWidth);
+    const NnSize3D vSize = size2D(kvType, seqLen * slots, kvWidth);
+    if (outKSize != nullptr) *outKSize = kSize;
+    if (outVSize != nullptr) *outVSize = vSize;
+    if (outKSlotStride != nullptr) *outKSlotStride = seqLen * kvWidth;
+    if (outVSlotStride != nullptr) *outVSlotStride = seqLen * kvWidth;
 }
 
 void printLlmHeader(LlmHeader *header) {
@@ -506,9 +581,14 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
     n.moeGateSize = size2D(F_32, h->dim, h->nExperts);
     const NnUint kvSlotCount = n.maxActiveSeqs;
     NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nNodes); //KVslice
-    const NnUint kvSlotStride = h->seqLen * kvCacheSlice.kvDim0;
-    kvCacheSlice.keySize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvDim0);
-    kvCacheSlice.valueSize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvDim0);
+    // Primary K/V caches at the configured precision. `kvSlotStrideK` is only
+    // meaningful for a quantized K cache (bytes per slot); `kvSlotStrideV` is
+    // what the attention op needs (token rows per slot).
+    NnUint kvSlotStrideK = 0u;
+    NnUint kvSlotStrideV = 0u;
+    makeKvCacheSizes(h->kvFloatType, kvSlotCount, h->seqLen, kvCacheSlice.kvDim0,
+        &kvCacheSlice.keySize, &kvCacheSlice.valueSize, &kvSlotStrideK, &kvSlotStrideV);
+    const NnUint kvSlotStride = kvSlotStrideV;
     NnMultiHeadAttSlice multiHeadAttSlice = sliceMultiHeadAtt(h->nHeads, h->seqLen, nNodes, nBatches);
 
     n.qSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->qDim);
@@ -742,13 +822,13 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
                 pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, kBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStride});
+                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStrideK, (NnUint)KV_ROLE_K});
             att.addOp(
                 OP_SHIFT, "block_shift_v", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, vTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, vBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStride});
+                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStrideV, (NnUint)KV_ROLE_V});
             att.addOp(
                 OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
                 pointerBatchedSliceConfig(SRC_BUFFER, zBufferIndex),
@@ -1098,10 +1178,37 @@ static NnNodeConfig buildLlmNodeInternal(
     // 2. 计算切分 (Slicing)
     const NnUint kvSlotCount = (n != nullptr) ? std::max<NnUint>(1u, n->maxActiveSeqs) : 1u;
     NnKvCacheSliceUneven kvCacheSlice = sliceKvCacheUneven(h->seqLen, h->headDim, plan, nodeIndex);
-    const NnUint localKvSlotStride = h->seqLen * kvCacheSlice.kvLen;
-    const NnUint fullKvSlotStride = h->seqLen * h->kvDim;
-    kvCacheSlice.keySize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvLen);
-    kvCacheSlice.valueSize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvLen);
+    // Mixed-precision KV: the primary caches run at h->kvFloatType, the
+    // redundant/shadow copies at h->shadowKvType. Both cover the same channel
+    // width (full global KV when the stage keeps full attention buffers, else
+    // this node's KV slice), so the two sizes differ only in precision.
+    const NnUint kvWidth = fullAttBuffers ? h->kvDim : kvCacheSlice.kvLen;
+    if (isKvQuantFloatType(h->kvFloatType) || isKvQuantFloatType(h->shadowKvType)) {
+        if ((kvWidth % KV_QUANT_GROUP_SIZE) != 0u)
+            throw std::runtime_error("Mixed-precision KV requires a 32-aligned KV width (node "
+                + std::to_string((unsigned long)nodeIndex) + " width " + std::to_string((unsigned long)kvWidth) + ")");
+    }
+    NnUint primaryKSlotStride = 0u;
+    NnUint primaryVSlotStride = 0u;
+    NnUint shadowKSlotStride = 0u;
+    NnUint shadowVSlotStride = 0u;
+    NnSize3D primaryKSize = kvCacheSlice.keySize;
+    NnSize3D primaryVSize = kvCacheSlice.valueSize;
+    NnSize3D shadowKSize = kvCacheSlice.keySize;
+    NnSize3D shadowVSize = kvCacheSlice.valueSize;
+    makeKvCacheSizes(h->kvFloatType, kvSlotCount, h->seqLen, kvWidth,
+        &primaryKSize, &primaryVSize, &primaryKSlotStride, &primaryVSlotStride);
+    makeKvCacheSizes(h->shadowKvType, kvSlotCount, h->seqLen, kvWidth,
+        &shadowKSize, &shadowVSize, &shadowKSlotStride, &shadowVSlotStride);
+    kvCacheSlice.keySize = primaryKSize;
+    kvCacheSlice.valueSize = primaryVSize;
+    // K and V need different slot strides as soon as either cache is
+    // quantized: a KIVI K cache counts bytes per slot, a V cache counts token
+    // rows. Both collapse to seqLen * width at F32.
+    const NnUint localKSlotStride = primaryKSlotStride;
+    const NnUint fullKSlotStride = primaryKSlotStride;
+    const NnUint localVSlotStride = primaryVSlotStride;
+    const NnUint fullVSlotStride = primaryVSlotStride;
     NnMultiHeadAttSliceUneven multiHeadAttSlice = sliceMultiHeadAttUneven(nBatches, h->nHeads, h->seqLen, plan, nodeIndex);
     
     const NnDimSplit *residentHeadSplit = (stageFullWeights && plan->headComputeSplit.starts != nullptr)
@@ -1582,12 +1689,13 @@ static NnNodeConfig buildLlmNodeInternal(
         assert(!useRecvHold || !isFirstStage);
         assert(!readFromStageCache || ppStageOutCacheBufferIndex != (NnUint)-1);
         allocateShadowScratchBuffers();
-        const NnUint redundantKBufferIndex = nodeBuilder.addBuffer(
-            "red_k",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.keySize);
-        const NnUint redundantVBufferIndex = nodeBuilder.addBuffer(
-            "red_v",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.valueSize);
+        // Redundant / shadow caches are allocated at h->shadowKvType (the
+        // cheap precision a takeover promotes away from). A takeover reuses
+        // these very buffer indices, so promoteShadowKvLayer resizes them in
+        // place and rescales both this segment's and the takeover segment's
+        // OP_SHIFT strides.
+        const NnUint redundantKBufferIndex = nodeBuilder.addBuffer("red_k", shadowKSize);
+        const NnUint redundantVBufferIndex = nodeBuilder.addBuffer("red_v", shadowVSize);
         if (layerKRegistry != nullptr && layerIndex < layerKRegistry->size()) {
             (*layerKRegistry)[layerIndex] = redundantKBufferIndex;
         }
@@ -1671,11 +1779,11 @@ static NnNodeConfig buildLlmNodeInternal(
             NnRopeOpConfig{h->ropeType, 0, n->positionPipeIndex, ropeCacheKBufferIndex, h->ropeScalingFactor, h->ropeScalingLowFreqFactor, h->ropeScalingHighFreqFactory, h->ropeScalingOrigMaxSeqLen, ropeSliceK});
 
         const NnShiftOpCodeConfig redShiftKCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, shadowKSlotStride, (NnUint)KV_ROLE_K}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, shadowKSlotStride, (NnUint)KV_ROLE_K};
         const NnShiftOpCodeConfig redShiftVCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, shadowVSlotStride, (NnUint)KV_ROLE_V}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, shadowVSlotStride, (NnUint)KV_ROLE_V};
         redAtt.addOp(OP_SHIFT, "block_shift_k", layerIndex,
             kTempSlicePtr, pointerRawConfig(SRC_BUFFER, redundantKBufferIndex),
             size0(), redShiftKCfg);
@@ -1795,7 +1903,7 @@ static NnNodeConfig buildLlmNodeInternal(
                 redundantVBufferIndex,
                 shadowScratch.att,
                 n->slotPipeIndex,
-                fullAttBuffers ? fullKvSlotStride : localKvSlotStride});
+                fullAttBuffers ? fullVSlotStride : localVSlotStride});
 
         if (shadowScratch.mhaOut != shadowScratch.mhaOutQ) {
             takeoverAtt.addOp(OP_CAST, "block_cast_y2", layerIndex,
@@ -1990,12 +2098,15 @@ static NnNodeConfig buildLlmNodeInternal(
     // 5. Layers Loop (PP: 只构建负责的层)
     for (NnUint layerIndex = startLayer; layerIndex < endLayer; layerIndex++) {
         // ... (这里的 K/V Buffer 是 Layer Local 的，需要 Slice 信息) ...
+        // Primary caches at h->kvFloatType: the local KV slice when this node
+        // owns only part of the KV heads, the full-width cache when the stage
+        // keeps full attention buffers.
         const NnUint kBufferIndex = nodeBuilder.addBuffer(
             "k",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.keySize);
+            fullAttBuffers ? primaryKSize : kvCacheSlice.keySize);
         const NnUint vBufferIndex = nodeBuilder.addBuffer(
             "v",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.valueSize);
+            fullAttBuffers ? primaryVSize : kvCacheSlice.valueSize);
         if (layerKRegistry != nullptr && layerIndex < layerKRegistry->size()) {
             (*layerKRegistry)[layerIndex] = kBufferIndex;
         }
@@ -2083,11 +2194,11 @@ static NnNodeConfig buildLlmNodeInternal(
         att.addOp(OP_ROPE, "block_rope_k", layerIndex, kTempSlicePtr, kTempSlicePtr, size0(), NnRopeOpConfig{h->ropeType, 0, n->positionPipeIndex, ropeCacheKBufferIndex, h->ropeScalingFactor, h->ropeScalingLowFreqFactor, h->ropeScalingHighFreqFactory, h->ropeScalingOrigMaxSeqLen, ropeSliceK});
 
         const NnShiftOpCodeConfig shiftKCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKSlotStride, (NnUint)KV_ROLE_K}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKSlotStride, (NnUint)KV_ROLE_K};
         const NnShiftOpCodeConfig shiftVCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullVSlotStride, (NnUint)KV_ROLE_V}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localVSlotStride, (NnUint)KV_ROLE_V};
         att.addOp(OP_SHIFT, "block_shift_k", layerIndex, kTempSlicePtr, pointerRawConfig(SRC_BUFFER, kBufferIndex), size0(), shiftKCfg);
         att.addOp(OP_SHIFT, "block_shift_v", layerIndex, vTempSlicePtr, pointerRawConfig(SRC_BUFFER, vBufferIndex), size0(), shiftVCfg);
 
@@ -2135,7 +2246,7 @@ static NnNodeConfig buildLlmNodeInternal(
                 vBufferIndex,
                 attBufferIndex,
                 n->slotPipeIndex,
-                fullAttBuffers ? fullKvSlotStride : localKvSlotStride});
+                fullAttBuffers ? fullVSlotStride : localVSlotStride});
 
 #if EDGEVISOR_DEBUG_ATTN
         printf(" [Node %u DEBUG] MHA: nHeads=%u nHeads0=%u qStart=%u qSliceD0=%u kvStart=%u kvDim0=%u kvStride=%u%s\n",

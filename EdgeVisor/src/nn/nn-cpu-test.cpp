@@ -276,6 +276,9 @@ struct KvMixedNet {
     NnNodeConfig node{};
     NnUint posPipe = 0u, slotPipe = 0u, xkPipe = 0u, xvPipe = 0u;
     NnUint qBuf = 0u, attBuf = 0u, zBuf = 0u, kBuf = 0u, vBuf = 0u;
+    NnUint shadowKBuf = 0u, shadowVBuf = 0u;
+    bool dual = false;
+    NnFloatType primaryKType = F_32, primaryVType = F_32;
     NnNetExecution *execution = nullptr;
     NnCpuDevice *device = nullptr;
     std::vector<NnExecutorDevice> devices;
@@ -284,6 +287,65 @@ struct KvMixedNet {
     bool built = false;
 
     void build(NnFloatType kvType_) {
+        build(kvType_, false);
+    }
+
+    // A node can hold two caches for the same layer: the primary "k"/"v" pair
+    // the stage runs on and the "red_k"/"red_v" spare a takeover promotes.
+    // dualPair builds exactly that shape so a test can prove a promotion leaves
+    // the primary pair alone.
+    void buildDualPair(NnFloatType primaryType, NnFloatType shadowType) {
+        build(primaryType, false);
+        dual = true;
+        primaryKType = primaryType;
+        primaryVType = primaryType;
+        NnNodeConfigBuilder nodeBuilder(0u);
+        for (NnUint b = 0u; b < node.nBuffers; ++b)
+            nodeBuilder.addBuffer(node.buffers[b].name, node.buffers[b].size);
+        releaseNodeConfig(&node);
+
+        const bool shadowQuant = isKvQuantFloatType(shadowType);
+        const NnSize3D shadowKSize = shadowQuant
+            ? sizeKvCacheK(shadowType, 1u, KVX_SEQ_LEN, KVX_KV_DIM)
+            : size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM);
+        const NnSize3D shadowVSize = shadowQuant
+            ? sizeKvCacheV(shadowType, 1u, KVX_SEQ_LEN, KVX_KV_DIM)
+            : size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM);
+        shadowKBuf = nodeBuilder.addBuffer("red_k", shadowKSize);
+        shadowVBuf = nodeBuilder.addBuffer("red_v", shadowVSize);
+        const NnUint shadowKSlotStride = shadowQuant ? (NnUint)shadowKSize.x : KVX_SEQ_LEN * KVX_KV_DIM;
+        const NnUint shadowVSlotStride = shadowQuant ? KVX_SEQ_LEN : KVX_SEQ_LEN * KVX_KV_DIM;
+
+        NnSegmentConfigBuilder seg;
+        seg.addOp(OP_SHIFT, "shadow_shift_k", 0u,
+            pointerBatchConfig(SRC_PIPE, xkPipe),
+            pointerRawConfig(SRC_BUFFER, shadowKBuf),
+            size0(),
+            NnShiftOpCodeConfig{posPipe, 0u, 0u, 0u, slotPipe, shadowKSlotStride, (NnUint)KV_ROLE_K});
+        seg.addOp(OP_SHIFT, "shadow_shift_v", 0u,
+            pointerBatchConfig(SRC_PIPE, xvPipe),
+            pointerRawConfig(SRC_BUFFER, shadowVBuf),
+            size0(),
+            NnShiftOpCodeConfig{posPipe, 0u, 0u, 0u, slotPipe, shadowVSlotStride, (NnUint)KV_ROLE_V});
+        seg.addOp(OP_MULTIHEAD_ATT, "shadow_att", 0u,
+            pointerBatchConfig(SRC_BUFFER, zBuf),
+            pointerBatchConfig(SRC_BUFFER, zBuf),
+            size0(),
+            NnMultiHeadAttOpConfig{
+                KVX_N_HEADS, KVX_N_HEADS, KVX_N_KV_HEADS, KVX_HEAD_DIM, KVX_SEQ_LEN,
+                KVX_Q_DIM, KVX_N_KV_HEADS * KVX_HEAD_DIM,
+                0u, KVX_Q_DIM,
+                0u, KVX_N_KV_HEADS * KVX_HEAD_DIM,
+                posPipe, qBuf, shadowKBuf, shadowVBuf, attBuf, slotPipe, shadowVSlotStride});
+        nodeBuilder.addSegment(seg.build());
+        node = nodeBuilder.build();
+    }
+
+    // shadowPair=true names the K/V buffers "red_k"/"red_v", which is how the
+    // real redundant / shadow segments register themselves. Promotion and
+    // demotion only ever convert buffers carrying that prefix, so a test that
+    // exercises them has to use the production naming.
+    void build(NnFloatType kvType_, bool shadowPair) {
         kvType = kvType_;
         NnNetConfigBuilder netBuilder(1u, KVX_N_BATCHES);
         posPipe = netBuilder.addPipe("POS", size2D(F_32, KVX_N_BATCHES, 1u));
@@ -295,12 +357,14 @@ struct KvMixedNet {
         qBuf = nodeBuilder.addBuffer("q", size2D(F_32, KVX_N_BATCHES, KVX_Q_DIM));
         attBuf = nodeBuilder.addBuffer("att", size2D(F_32, KVX_N_BATCHES, KVX_N_HEADS * KVX_SEQ_LEN));
         zBuf = nodeBuilder.addBuffer("z", size2D(F_32, KVX_N_BATCHES, KVX_Q_DIM));
+        const char *kName = shadowPair ? "red_k" : "k_cache";
+        const char *vName = shadowPair ? "red_v" : "v_cache";
         if (isKvQuantFloatType(kvType_)) {
-            kBuf = nodeBuilder.addBuffer("k_cache", sizeKvCacheK(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
-            vBuf = nodeBuilder.addBuffer("v_cache", sizeKvCacheV(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
+            kBuf = nodeBuilder.addBuffer(kName, sizeKvCacheK(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
+            vBuf = nodeBuilder.addBuffer(vName, sizeKvCacheV(kvType_, 1u, KVX_SEQ_LEN, KVX_KV_DIM));
         } else {
-            kBuf = nodeBuilder.addBuffer("k_cache", size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
-            vBuf = nodeBuilder.addBuffer("v_cache", size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
+            kBuf = nodeBuilder.addBuffer(kName, size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
+            vBuf = nodeBuilder.addBuffer(vName, size2D(F_32, KVX_SEQ_LEN, KVX_KV_DIM));
         }
 
         const bool quant = isKvQuantFloatType(kvType_);
@@ -544,6 +608,11 @@ void testKvRowCrossPrecisionTransfer() {
 // promoteShadowKvLayer (Q2 -> Q4, Q2 -> F32) and demotePrimaryKvToShadow
 // (F32 -> Q2): the buffers swap precision mid-stream, later tokens keep
 // running correctly and a rollback replay stays consistent.
+//
+// The pair under conversion is named "red_k"/"red_v" because that is the only
+// thing promotion and demotion are allowed to touch. Anything else in a node
+// config is a primary cache and must survive a takeover untouched, which
+// testKvTakeoverSparesPrimary asserts separately.
 void testKvPromoteDemote() {
     std::vector<std::vector<float>> kRows, vRows;
     std::vector<float> q;
@@ -555,7 +624,7 @@ void testKvPromoteDemote() {
 
     {
         KvMixedNet g;
-        g.build(F_Q2_KV);
+        g.build(F_Q2_KV, true);
         g.start();
         g.fillQ(q);
         for (NnUint pos = 0; pos <= 40u; pos++)
@@ -591,7 +660,7 @@ void testKvPromoteDemote() {
 
     {
         KvMixedNet g;
-        g.build(F_32);
+        g.build(F_32, true);
         g.start();
         g.fillQ(q);
         for (NnUint pos = 0; pos <= 40u; pos++)
@@ -616,6 +685,64 @@ void testKvPromoteDemote() {
     fflush(stdout);
 }
 
+// A stage that owns a layer has both a primary "k"/"v" pair and a "red_k"/"red_v"
+// spare for it, and every segment carries an OP_MULTIHEAD_ATT with the same
+// layer index. Promotion and demotion must therefore filter by buffer name: a
+// takeover that converted the primary cache would corrupt the layer the stage
+// is still running. This pins that property in both directions.
+void testKvTakeoverSparesPrimary() {
+    KvMixedNet g;
+    g.buildDualPair(F_Q4_KV, F_Q2_KV);
+    g.start();
+    // Zero both pairs so the sealed cursors start at a known value.
+    std::memset(g.device->buffers[g.shadowKBuf], 0, g.node.buffers[g.shadowKBuf].size.nBytes);
+    std::memset(g.device->buffers[g.shadowVBuf], 0, g.node.buffers[g.shadowVBuf].size.nBytes);
+    assert(g.node.buffers[g.kBuf].size.floatType == F_Q4_KV);
+    assert(g.node.buffers[g.shadowKBuf].size.floatType == F_Q2_KV);
+
+    NnUint convertUs = 0u;
+    // Promote the shadow pair to F32; the primary Q4 pair must not move.
+    assert(g.executor->promoteShadowKvLayer(0u, F_32, 33u, &convertUs));
+    assert(g.node.buffers[g.shadowKBuf].size.floatType == F_32);
+    assert(g.node.buffers[g.shadowVBuf].size.floatType == F_32);
+    assert(g.node.buffers[g.kBuf].size.floatType == F_Q4_KV);
+    assert(g.node.buffers[g.vBuf].size.floatType == F_Q4_KV);
+    // A promoted layer that is already at the target precision reports false
+    // rather than re-converting, so a repeated takeover is idempotent.
+    assert(!g.executor->promoteShadowKvLayer(0u, F_32, 33u, &convertUs));
+    assert(g.executor->kvConvertCount() == 1u);
+    assert(g.executor->kvConvertUsTotal() == (unsigned long long)0u || g.executor->kvConvertUsTotal() > 0ull);
+
+    // Demand back down to Q2; again only the shadow pair moves.
+    assert(g.executor->demotePrimaryKvToShadow(0u, F_Q2_KV));
+    assert(g.node.buffers[g.shadowKBuf].size.floatType == F_Q2_KV);
+    assert(g.node.buffers[g.shadowVBuf].size.floatType == F_Q2_KV);
+    assert(g.node.buffers[g.kBuf].size.floatType == F_Q4_KV);
+    assert(g.node.buffers[g.vBuf].size.floatType == F_Q4_KV);
+    assert(g.executor->kvConvertCount() == 2u);
+
+    // A node with only the primary pair has nothing to promote: the name
+    // filter must find no candidate instead of converting the primary cache.
+    {
+        KvMixedNet primaryOnly;
+        primaryOnly.build(F_Q4_KV, false);
+        primaryOnly.start();
+        NnUint unusedUs = 0u;
+        assert(!primaryOnly.executor->promoteShadowKvLayer(0u, F_32, 33u, &unusedUs));
+        assert(primaryOnly.node.buffers[primaryOnly.kBuf].size.floatType == F_Q4_KV);
+        assert(primaryOnly.node.buffers[primaryOnly.vBuf].size.floatType == F_Q4_KV);
+        // Demotion has the same shape of guard.
+        assert(!primaryOnly.executor->demotePrimaryKvToShadow(0u, F_Q2_KV));
+        assert(primaryOnly.node.buffers[primaryOnly.kBuf].size.floatType == F_Q4_KV);
+        assert(primaryOnly.executor->kvConvertCount() == 0u);
+        primaryOnly.release();
+    }
+
+    g.release();
+    printf("✅ %24s passed\n", "kvTakeoverSparesPrimary");
+    fflush(stdout);
+}
+
 } // namespace
 
 int main() {
@@ -626,6 +753,7 @@ int main() {
     testMixedPrecisionKvGraph(F_Q2_KV, 0.40f);
     testKvRowCrossPrecisionTransfer();
     testKvPromoteDemote();
+    testKvTakeoverSparesPrimary();
 
     NnUint nThreads = 2;
     NnNetConfig netConfig;

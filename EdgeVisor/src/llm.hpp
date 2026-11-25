@@ -75,6 +75,12 @@ typedef struct {
 
     NnFloatType weightType;
     NnFloatType syncType;
+    // Mixed-precision KV. `kvFloatType` is the precision of the primary K/V
+    // caches every layer runs on; `shadowKvType` is the precision of the
+    // redundant boundary copies a takeover can promote. Both default to F_32,
+    // which reproduces the pre-mixed-precision graph byte for byte.
+    NnFloatType kvFloatType;
+    NnFloatType shadowKvType;
 } LlmHeader;
 
 enum RuntimeLayerRole : NnByte {
@@ -183,6 +189,27 @@ typedef struct {
 
 
 LlmHeader loadLlmHeader(const char* path, const unsigned int maxSeqLen, NnFloatType syncType);
+
+// --kv-float-type / --shadow-kv-type value parsing. `shadow` selects the Q2
+// alias set: a primary cache promotes *to* Q4/F32, a shadow cache demotes to
+// Q2. Throws std::runtime_error on an unknown or inapplicable value.
+NnFloatType parseKvFloatTypeValue(const char *text, bool shadow);
+
+// Sizes one K/V cache pair for `kvType` over `kvSlotCount` request slots.
+// F_32 keeps the plain (seqLen * slots, width) element layout; the KIVI types
+// use nn-core's per-slot K byte layout and V's blocked row layout. The strides
+// are what OP_SHIFT needs: quantized K counts bytes per slot, quantized V
+// counts token rows per slot.
+void makeKvCacheSizes(
+    NnFloatType kvType,
+    NnUint kvSlotCount,
+    NnUint seqLen,
+    NnUint kvWidth,
+    NnSize3D *outKSize,
+    NnSize3D *outVSize,
+    NnUint *outKSlotStride,
+    NnUint *outVSlotStride);
+
 void printLlmHeader(LlmHeader *header);
 LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches);
 LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiveSeqs);

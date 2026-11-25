@@ -113,6 +113,14 @@ public:
     char *ablationLogPath;
     char *experimentId;
     char *ioProfileLogPath;
+    // Mixed-precision KV. The primary K/V caches run at kvFloatType and the
+    // redundant/shadow copies at shadowKvType; both default to F_32.
+    // kvFloatTypeExplicit / shadowKvTypeExplicit record that the run named a
+    // precision, so bootstrap and probe paths do not overwrite it.
+    NnFloatType kvFloatType;
+    NnFloatType shadowKvType;
+    bool kvFloatTypeExplicit;
+    bool shadowKvTypeExplicit;
 
     // worker
     NnUint port;
@@ -559,10 +567,15 @@ typedef struct {
     NnUint joinLayerEnd;
     NnUint joinStageIndex;
     NnUint boundaryDepthsLen; // bytes including '\\0' if present
+    // Mixed-precision KV (NnFloatType as NnUint). The worker must build the
+    // same buffers the root did, or the bootstrapped node config would size
+    // its K/V caches differently from the root's.
+    NnUint kvFloatType;
+    NnUint shadowKvType;
 } LlmBootstrapPacket;
 
 static constexpr NnUint LLM_BOOTSTRAP_MAGIC = 0x4d424c44u; // 'DLBM' little-endian
-static constexpr NnUint LLM_BOOTSTRAP_VERSION = 15u;
+static constexpr NnUint LLM_BOOTSTRAP_VERSION = 16u;
 
 static constexpr NnUint LLM_SAMPLED_TOKEN_MAGIC = 0x4b545344u; // 'DSTK' little-endian
 static constexpr NnUint LLM_SAMPLED_TOKEN_VERSION = 1u;

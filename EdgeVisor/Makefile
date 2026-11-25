@@ -242,8 +242,8 @@ algo2-test: src/test/test_algo2.cpp algo2.o tpot-algorithm.o
 failover-gate-test: src/test/test_failover_gate.cpp
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 
-device-profile-test: src/test/test_device_profile.cpp
-	$(CXX) $(CXXFLAGS) src/test/test_device_profile.cpp -o $@ $(LIBS)
+device-profile-test: src/test/test_device_profile.cpp nn-quants.o
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LIBS)
 
 token-timing-test: src/test/test_token_timing.cpp token-timing.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)

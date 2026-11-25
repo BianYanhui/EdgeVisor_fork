@@ -679,7 +679,7 @@ NnExecutorException::NnExecutorException(const std::string message)
 
 NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *devices, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark)
     : netExecution(netExecution), nodeConfig(nodeConfig), segments(nodeConfig->nSegments), steps(), segmentKinds(), segmentRuntimeRoles(), segmentLayerIndex(), segmentHasExecOps(), segmentEnabled(nullptr), threads(nullptr)
-    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), bubbleShadowStepIndices(), shadowFilledThrough_(), segmentSyncProfileKinds()
+    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), bubbleShadowStepIndices(), shadowFilledThrough_(), kvConvertUsTotal_(0ull), kvConvertCount_(0u), segmentSyncProfileKinds()
     , residencyDevice(nullptr)
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
@@ -2135,13 +2135,21 @@ bool NnExecutor::applyTransferredKvRow(
 // segment that owns an OP_MULTIHEAD_ATT for `layerIndex`, derives the new K/V
 // buffer geometries for `targetKvType` and asks the owning device to convert
 // the buffer pair in place. Callers must refresh segment pointers afterwards.
+//
+// onlyRedundant restricts the walk to buffers named "red_*". Takeover
+// promotion and rollback demotion must never touch the main "k"/"v" chain: a
+// stage that owns a layer has both a primary and a redundant cache for it, and
+// both segments carry an OP_MULTIHEAD_ATT with the same layer index. Without
+// the name filter a promotion would silently rewrite the primary cache of the
+// layer the stage is still running.
 static bool convertExecutorKvBuffers(
     NnNodeConfig *nodeConfig,
     std::vector<std::unique_ptr<NnDeviceSegment>> &segments,
     NnUint layerIndex,
     NnFloatType targetKvType,
     NnUint filledThrough,
-    NnUint *outConvertUs) {
+    NnUint *outConvertUs,
+    bool onlyRedundant = false) {
     if (outConvertUs != nullptr) *outConvertUs = 0u;
     if (nodeConfig == nullptr || segments.empty()) return false;
 
@@ -2169,6 +2177,12 @@ static bool convertExecutorKvBuffers(
             const NnUint kBuf = cfg->keyCacheBufferIndex;
             const NnUint vBuf = cfg->valueCacheBufferIndex;
             if (kBuf >= nodeConfig->nBuffers || vBuf >= nodeConfig->nBuffers) continue;
+            if (onlyRedundant) {
+                const char *kName = nodeConfig->buffers[kBuf].name;
+                const char *vName = nodeConfig->buffers[vBuf].name;
+                if (kName == nullptr || vName == nullptr) continue;
+                if (std::strncmp(kName, "red_", 4) != 0 || std::strncmp(vName, "red_", 4) != 0) continue;
+            }
             const NnSize3D &kOld = nodeConfig->buffers[kBuf].size;
             const NnSize3D &vOld = nodeConfig->buffers[vBuf].size;
             const NnFloatType srcKvType = kOld.floatType; // copy: conversion mutates the config
@@ -2203,27 +2217,38 @@ static bool convertExecutorKvBuffers(
             convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
             convertedAny = true;
 
-            // The KV shift ops in this segment still carry the per-slot stride
-            // of the previous precision. A quantized K cache encodes its slot
-            // extent in bytes, while a quantized V cache counts token rows and
-            // F_32 caches keep the plain element stride, so the value has to be
-            // re-derived from the new geometry. Backend refreshPointers() only
-            // re-derives the quantized K case, so F_32 has to be set here.
+            // The KV shift ops still carry the per-slot stride of the previous
+            // precision. A quantized K cache encodes its slot extent in bytes,
+            // while a quantized V cache counts token rows and F_32 caches keep
+            // the plain element stride, so the value has to be re-derived from
+            // the new geometry. Backend refreshPointers() only re-derives the
+            // quantized K case, so F_32 has to be set here.
+            //
+            // Both the shadow segment and the takeover segment write into this
+            // same buffer pair (they share red_k/red_v), so every segment on
+            // the node is rescanned, not just the one that owned the attention
+            // op that triggered the conversion.
             const bool quantTarget = isKvQuantFloatType(targetKvType);
-            for (NnUint j = 0; j < seg->nOps; ++j) {
-                const NnOpConfig &shiftOp = seg->ops[j];
-                if (shiftOp.code != OP_SHIFT || shiftOp.config == nullptr) continue;
-                if (shiftOp.output.source != SRC_BUFFER) continue;
-                auto *shiftCfg = (NnShiftOpCodeConfig *)shiftOp.config;
-                if (shiftCfg->kvSlotStride == 0u && kvSlotCount <= 1u) continue;
-                const bool pointsToK = shiftOp.output.pointerIndex == kBuf;
-                const bool pointsToV = shiftOp.output.pointerIndex == vBuf;
-                const bool isK = pointsToK || (!pointsToV && shiftCfg->kvRole == (NnUint)KV_ROLE_K);
-                const bool isV = pointsToV || (!pointsToK && shiftCfg->kvRole == (NnUint)KV_ROLE_V);
-                if (isK)
-                    shiftCfg->kvSlotStride = quantTarget ? (NnUint)newKSize.x : (seqLen * kvWidth);
-                else if (isV)
-                    shiftCfg->kvSlotStride = quantTarget ? seqLen : (seqLen * kvWidth);
+            for (NnUint ts = 0; ts < nodeConfig->nSegments; ++ts) {
+                NnSegmentConfig *shiftSeg = &nodeConfig->segments[ts];
+                for (NnUint j = 0; j < shiftSeg->nOps; ++j) {
+                    const NnOpConfig &shiftOp = shiftSeg->ops[j];
+                    if (shiftOp.code != OP_SHIFT || shiftOp.config == nullptr) continue;
+                    if (shiftOp.output.source != SRC_BUFFER) continue;
+                    if (shiftOp.output.pointerIndex != kBuf && shiftOp.output.pointerIndex != vBuf) continue;
+                    auto *shiftCfg = (NnShiftOpCodeConfig *)shiftOp.config;
+                    // An F32 single-slot cache keeps stride 0, which is the
+                    // legacy "no slot dimension" encoding; do not disturb it.
+                    if (shiftCfg->kvSlotStride == 0u && kvSlotCount <= 1u) continue;
+                    const bool pointsToK = shiftOp.output.pointerIndex == kBuf;
+                    const bool pointsToV = shiftOp.output.pointerIndex == vBuf;
+                    const bool isK = pointsToK || (!pointsToV && shiftCfg->kvRole == (NnUint)KV_ROLE_K);
+                    const bool isV = pointsToV || (!pointsToK && shiftCfg->kvRole == (NnUint)KV_ROLE_V);
+                    if (isK)
+                        shiftCfg->kvSlotStride = quantTarget ? (NnUint)newKSize.x : (seqLen * kvWidth);
+                    else if (isV)
+                        shiftCfg->kvSlotStride = quantTarget ? seqLen : (seqLen * kvWidth);
+                }
             }
 
             std::printf("🔀 [kv-convert] node=%u seg=%u layer=%u %s -> %s kvWidth=%u slots=%u filled=%u us=%llu\n",
@@ -2245,9 +2270,23 @@ static bool convertExecutorKvBuffers(
 }
 
 bool NnExecutor::promoteShadowKvLayer(NnUint layerIndex, NnFloatType targetKvType, NnUint filledThrough, NnUint *outConvertUs) {
-    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, outConvertUs);
-    if (any)
+    // A caller that does not know the fill cursor must not hand the conversion
+    // a zero window: that would promote the K/V layout but leave every token
+    // behind. Fall back to the shadow bookkeeping, then to the execution cursor.
+    if (filledThrough == 0u && netExecution != nullptr) {
+        if ((size_t)layerIndex < shadowFilledThrough_.size())
+            filledThrough = shadowFilledThrough_[(size_t)layerIndex];
+        const NnUint cursor = netExecution->position + std::max<NnUint>(netExecution->batchSize, 1u);
+        if (cursor > filledThrough) filledThrough = cursor;
+    }
+    NnUint convertUs = 0u;
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, &convertUs, true);
+    if (any) {
         refreshPointers();
+        kvConvertUsTotal_ += (unsigned long long)convertUs;
+        kvConvertCount_ += 1u;
+    }
+    if (outConvertUs != nullptr) *outConvertUs = convertUs;
     return any;
 }
 
@@ -2263,9 +2302,16 @@ bool NnExecutor::demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKv
         if (cursor > filledThrough)
             filledThrough = cursor;
     }
-    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, nullptr);
-    if (any)
+    NnUint convertUs = 0u;
+    // onlyRedundant: a layer this stage still owns has a primary "k"/"v" pair
+    // that must keep running at the primary precision. Only the "red_*" spare
+    // is rolled back, so the same call is safe on every rollback / rejoin path.
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, &convertUs, true);
+    if (any) {
         refreshPointers();
+        kvConvertUsTotal_ += (unsigned long long)convertUs;
+        kvConvertCount_ += 1u;
+    }
     return any;
 }
 
