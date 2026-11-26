@@ -363,6 +363,10 @@ private:
     void replayRedundantLayer(NnUint layerIndex);
     void resetBubbleShadowStateForForward();
     void drainBubbleShadowKv();
+    // Re-resolve pointers/config bindings for the segments a KV buffer
+    // conversion rewrote, without the whole-executor refresh that refuses to
+    // run while the executor is alive.
+    void refreshTouchedSegmentPointers(const std::vector<NnUint> &segmentIndices);
     // True when the PP root-wait bubble on this node can host the shadow KV
     // pass: shadow KV on, async bubble enabled, single executor thread, and the
     // step really is a pure root-wait sync with work still queued.

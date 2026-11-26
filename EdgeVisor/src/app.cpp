@@ -7332,8 +7332,17 @@ static std::map<std::string, unsigned> g_memoryLayerCap;
 static std::map<std::string, unsigned long long> g_memoryFreeBytes;
 static std::string g_autoBoundaryDepths;
 
+// Cache key for one device. The port has to be part of it: a multi-worker run
+// on this host reaches 127.0.0.1:31301, :31302 and :31303, and keying on the
+// bare host made all three share one entry, so every stage reported the free
+// bytes of whichever worker happened to be probed first.
+static std::string memoryDeviceKey(const char *host, int port) {
+    if (host == nullptr) return std::string("local");
+    return std::string(host) + ":" + std::to_string(port);
+}
+
 static unsigned memoryLayerCap(const char *host, int port, const ModelShape &shape) {
-    const std::string key = host == nullptr ? std::string("local") : std::string(host);
+    const std::string key = memoryDeviceKey(host, port);
     const std::map<std::string, unsigned>::const_iterator found = g_memoryLayerCap.find(key);
     if (found != g_memoryLayerCap.end()) return found->second;
     if (host == nullptr) {
@@ -7361,7 +7370,7 @@ static unsigned memoryLayerCap(const char *host, int port, const ModelShape &sha
 // Free bytes this device reported, or 0 when it never answered. Cached next to
 // the layer cap so the mixed-precision shadow budget costs no extra probe.
 static unsigned long long memoryFreeBytes(const char *host, int port, const ModelShape &shape) {
-    const std::string key = host == nullptr ? std::string("local") : std::string(host);
+    const std::string key = memoryDeviceKey(host, port);
     const std::map<std::string, unsigned long long>::const_iterator found = g_memoryFreeBytes.find(key);
     if (found != g_memoryFreeBytes.end()) return found->second;
     (void)memoryLayerCap(host, port, shape); // fills the cache
@@ -7682,8 +7691,18 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
                     port = (int)args->workerPorts[node - 1u];
                 }
                 const unsigned long long nodeFree = memoryFreeBytes(host, port, shape);
-                if (nodeFree == 0ull) { freeBytes = 0ull; break; }
-                if (freeBytes == 0ull || nodeFree < freeBytes) freeBytes = nodeFree;
+                // A restricted-budget run states its budget through
+                // EDGEVISOR_FREE_BYTES_OVERRIDE, which is the number every
+                // placement formula inside device_profile.hpp really spends.
+                // Applying it here too means a worker whose probe did not carry
+                // free bytes still prices its stage with the budget the run
+                // asked for, instead of collapsing stages 1..3 to zero while
+                // stage 0 (which always has a local free-byte reading) reports
+                // a real cap.
+                const unsigned long long nodeBudget =
+                    freeBytesOverride() > 0ull ? effectiveFreeBytes(nodeFree) : nodeFree;
+                if (nodeBudget == 0ull) { freeBytes = 0ull; break; }
+                if (freeBytes == 0ull || nodeBudget < freeBytes) freeBytes = nodeBudget;
             }
             mixedCaps[s] = freeBytes > 0ull
                 ? estimateShadowCapWithPrecision(freeBytes, primary[s], shape) : 0u;
@@ -7802,6 +7821,8 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
 static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, const ModelShape *shape) {
     SpeedDeviceProfile profile = unknownSpeedProfile();
     const std::string key = host == nullptr ? std::string("local") : std::string(host);
+    // The memory caches key on host:port, the speed cache on host alone.
+    const std::string memKey = memoryDeviceKey(host, port);
     if (host != nullptr && knownSpeedProfile(host, &profile)) {
         if (shape != nullptr && live) {
             double ms = 0.0;
@@ -7812,7 +7833,11 @@ static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, 
             if (queryWorkerSpeedProfile(host, port, shape->dim, shape->hiddenDim, shape->nHeads, shape->nKvHeads,
                     shape->maxSeqLen, shape->nLayers, shape->weightType, &ms, &cap, name, sizeof(name), &freeBytes)
                     && cap > 0u) {
-                g_memoryLayerCap[key] = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
+                // Store the free bytes next to the cap: this probe is often the
+                // only one a device gets, and a later memoryFreeBytes() would
+                // otherwise hit the cap cache, skip its own probe, and report 0.
+                if (freeBytes > 0ull) g_memoryFreeBytes[memKey] = freeBytes;
+                g_memoryLayerCap[memKey] = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
                 profile.cap = std::min(profile.cap, cap);
             }
             cacheSpeedProfile(key, profile);
@@ -7834,7 +7859,8 @@ static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, 
         profile = unknownSpeedProfile();
     } else {
         const unsigned resident = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
-        if (resident > 0u) g_memoryLayerCap[key] = resident;
+        if (resident > 0u) g_memoryLayerCap[memKey] = resident;
+        if (freeBytes > 0ull) g_memoryFreeBytes[memKey] = freeBytes;
         profile = makeSpeedProfile(ms, cap, name[0] == '\0' ? "measured" : name);
     }
     cacheSpeedProfile(key, profile);
@@ -7885,7 +7911,7 @@ static std::string speedPackRatios(const AppCliArgs *args, NnUint nLayers, const
         };
         tighten(0u, std::string("local"));
         for (NnUint i = 0; i < args->nWorkers; ++i)
-            tighten(i + 1u, std::string(args->workerHosts[i]));
+            tighten(i + 1u, memoryDeviceKey(args->workerHosts[i], (int)args->workerPorts[i]));
     }
     std::ostringstream classes;
     for (NnUint i = 0; i < nNodes; ++i) {

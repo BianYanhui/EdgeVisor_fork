@@ -1770,6 +1770,23 @@ void NnExecutor::refreshPointers() {
     edgevisorAblationLogEvent(event);
 }
 
+void NnExecutor::refreshTouchedSegmentPointers(const std::vector<NnUint> &segmentIndices) {
+    if (nodeConfig == nullptr) return;
+    // No isAlive guard on purpose: the caller is a KV buffer conversion, and a
+    // real dropout runs it from the failover hook while the forward that
+    // noticed the dead peer is still on the stack. The converted buffers belong
+    // to the layer's redundant/shadow segments only, which are idle at this
+    // point (the gate has not opened before a promotion, and has just closed
+    // after a demotion), so refreshing them cannot race a running op.
+    for (size_t i = 0; i < segmentIndices.size(); ++i) {
+        const NnUint segmentIndex = segmentIndices[i];
+        if (segmentIndex >= nodeConfig->nSegments || segmentIndex >= segments.size()) continue;
+        NnDeviceSegment *segment = segments[segmentIndex].get();
+        if (segment == nullptr) continue;
+        segment->refreshPointers();
+    }
+}
+
 void NnExecutor::setPartitionPlan(const NnUnevenPartitionPlan *plan) {
     if (context.isAlive.load()) {
         throw std::runtime_error("Cannot update partition plan while executor is running");
@@ -2256,7 +2273,20 @@ bool NnExecutor::applyTransferredKvRow(
 // Shared worker for promoteShadowKvLayer / demotePrimaryKvToShadow: walks every
 // segment that owns an OP_MULTIHEAD_ATT for `layerIndex`, derives the new K/V
 // buffer geometries for `targetKvType` and asks the owning device to convert
-// the buffer pair in place. Callers must refresh segment pointers afterwards.
+// the buffer pair in place.
+//
+// Only the segments it reports back through `outTouchedSegments` need a pointer
+// refresh, and the caller must refresh exactly those. Converting a whole
+// executor used to mean NnExecutor::refreshPointers(), which refuses to run
+// while the executor is alive. That is precisely the situation a real dropout
+// creates: the failover hook fires from inside a forward (enableArmedSlice,
+// before the activated redundant segment has run at all), so the global
+// refresh threw "Cannot refresh pointers while executor is running" and took
+// the pipeline down with the takeover. The converted buffers only belong to
+// the layer's own redundant/shadow segments, which are silent on both paths --
+// before promotion the gate has not opened yet, after demotion it has just
+// closed -- so refreshing just those segments is both sufficient and free of
+// concurrent access.
 //
 // onlyRedundant restricts the walk to buffers named "red_*". Takeover
 // promotion and rollback demotion must never touch the main "k"/"v" chain: a
@@ -2271,12 +2301,22 @@ static bool convertExecutorKvBuffers(
     NnFloatType targetKvType,
     NnUint filledThrough,
     NnUint *outConvertUs,
-    bool onlyRedundant = false) {
+    bool onlyRedundant = false,
+    std::vector<NnUint> *outTouchedSegments = nullptr) {
     if (outConvertUs != nullptr) *outConvertUs = 0u;
+    if (outTouchedSegments != nullptr) outTouchedSegments->clear();
     if (nodeConfig == nullptr || segments.empty()) return false;
 
     bool convertedAny = false;
     unsigned long long convertUsTotal = 0ull;
+    // Collect the segments whose op configs this conversion rewrote. The caller
+    // refreshes exactly these, which is what keeps a live takeover working.
+    auto markTouched = [&](NnUint segmentIndex) {
+        if (outTouchedSegments == nullptr) return;
+        for (size_t i = 0; i < outTouchedSegments->size(); ++i)
+            if ((*outTouchedSegments)[i] == segmentIndex) return;
+        outTouchedSegments->push_back(segmentIndex);
+    };
 
     for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
         if (s >= segments.size()) continue;
@@ -2338,6 +2378,8 @@ static bool convertExecutorKvBuffers(
             if (!ok) continue;
             convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
             convertedAny = true;
+            // This segment's own bindings point at the replaced buffers.
+            markTouched(s);
 
             // The KV shift ops still carry the per-slot stride of the previous
             // precision. A quantized K cache encodes its slot extent in bytes,
@@ -2349,12 +2391,29 @@ static bool convertExecutorKvBuffers(
             // Both the shadow segment and the takeover segment write into this
             // same buffer pair (they share red_k/red_v), so every segment on
             // the node is rescanned, not just the one that owned the attention
-            // op that triggered the conversion.
+            // op that triggered the conversion. Each segment that binds either
+            // buffer is recorded, because its pointers now point at memory the
+            // conversion replaced.
             const bool quantTarget = isKvQuantFloatType(targetKvType);
             for (NnUint ts = 0; ts < nodeConfig->nSegments; ++ts) {
                 NnSegmentConfig *shiftSeg = &nodeConfig->segments[ts];
                 for (NnUint j = 0; j < shiftSeg->nOps; ++j) {
                     const NnOpConfig &shiftOp = shiftSeg->ops[j];
+                    const bool bindsPair =
+                        (shiftOp.input.source == SRC_BUFFER &&
+                            (shiftOp.input.pointerIndex == kBuf || shiftOp.input.pointerIndex == vBuf)) ||
+                        (shiftOp.output.source == SRC_BUFFER &&
+                            (shiftOp.output.pointerIndex == kBuf || shiftOp.output.pointerIndex == vBuf));
+                    // An attention op reaches the pair through its config, not
+                    // through a pointer config, so it needs the same treatment:
+                    // the takeover segment reads red_k/red_v this way and would
+                    // otherwise keep a binding to the replaced buffers.
+                    bool attUsesPair = false;
+                    if (shiftOp.code == OP_MULTIHEAD_ATT && shiftOp.config != nullptr) {
+                        const auto *attCfg = (const NnMultiHeadAttOpConfig *)shiftOp.config;
+                        attUsesPair = attCfg->keyCacheBufferIndex == kBuf || attCfg->valueCacheBufferIndex == vBuf;
+                    }
+                    if (bindsPair || attUsesPair) markTouched(ts);
                     if (shiftOp.code != OP_SHIFT || shiftOp.config == nullptr) continue;
                     if (shiftOp.output.source != SRC_BUFFER) continue;
                     if (shiftOp.output.pointerIndex != kBuf && shiftOp.output.pointerIndex != vBuf) continue;
@@ -2402,9 +2461,10 @@ bool NnExecutor::promoteShadowKvLayer(NnUint layerIndex, NnFloatType targetKvTyp
         if (cursor > filledThrough) filledThrough = cursor;
     }
     NnUint convertUs = 0u;
-    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, &convertUs, true);
+    std::vector<NnUint> touched;
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, &convertUs, true, &touched);
     if (any) {
-        refreshPointers();
+        refreshTouchedSegmentPointers(touched);
         kvConvertUsTotal_ += (unsigned long long)convertUs;
         kvConvertCount_ += 1u;
     }
@@ -2428,9 +2488,10 @@ bool NnExecutor::demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKv
     // onlyRedundant: a layer this stage still owns has a primary "k"/"v" pair
     // that must keep running at the primary precision. Only the "red_*" spare
     // is rolled back, so the same call is safe on every rollback / rejoin path.
-    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, &convertUs, true);
+    std::vector<NnUint> touched;
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, &convertUs, true, &touched);
     if (any) {
-        refreshPointers();
+        refreshTouchedSegmentPointers(touched);
         kvConvertUsTotal_ += (unsigned long long)convertUs;
         kvConvertCount_ += 1u;
     }
