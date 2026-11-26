@@ -1,0 +1,143 @@
+EdgeVisor Q80 PP Activation — Unified Summary Statistics (4x Tesla T4 & 5-Node Edge)
+======================================================================================
+
+1. PP Activation Wire Bytes & Compression
+--------------------------------------------------------------------------------------
+llama3.2-3b  dim=3072 blocks=96: FP32=12288 B/tok -> Q80=3264 B/tok (payload=3072 B + fp16_scales=192 B [5.88%]; ratio=0.265625, 3.7647x smaller, -73.44%)
+qwen3-8b     dim=4096 blocks=128: FP32=16384 B/tok -> Q80=4352 B/tok (payload=4096 B + fp16_scales=256 B [5.88%]; ratio=0.265625, 3.7647x smaller, -73.44%)
+
+4xT4            llama3.2-3b  seq=512  total_sent:      7.89 ->    2.10 MB (3.7647x) | hop_avg:    54034 ->  14353 B
+4xT4            llama3.2-3b  seq=2048 total_sent:     26.76 ->    7.11 MB (3.7647x) | hop_avg:   136547 ->  36270 B
+4xT4            qwen3-8b     seq=512  total_sent:     10.52 ->    2.79 MB (3.7647x) | hop_avg:    72045 ->  19137 B
+4xT4            qwen3-8b     seq=2048 total_sent:     35.68 ->    9.48 MB (3.7647x) | hop_avg:   182063 ->  48360 B
+Edge-Wired      llama3.2-3b  seq=1024 total_sent:     20.68 ->    5.49 MB (3.7647x) | hop_avg:   101376 ->  26928 B
+Edge-Wired      qwen3-8b     seq=1024 total_sent:     26.79 ->    7.12 MB (3.7647x) | hop_avg:   182230 ->  48405 B
+Edge-HybridWiFi llama3.2-3b  seq=1024 total_sent:     20.68 ->    5.49 MB (3.7647x) | hop_avg:   101376 ->  26928 B
+Edge-HybridWiFi qwen3-8b     seq=1024 total_sent:     26.79 ->    7.12 MB (3.7647x) | hop_avg:   182230 ->  48405 B
+
+2. 4x Tesla T4 Latency (3 interleaved repeats, mean +- sd)
+--------------------------------------------------------------------------------------
+T4 llama3.2-3b  s=512  TTFT(load+prefill) f32=  6421.98+-369.58 q80=  6345.74+-309.28 delta=  -76.24 ms ( -1.19%)
+T4 llama3.2-3b  s=512  Prefill(steady)    f32=  2429.21+- 41.83 q80=  2450.86+- 53.12 delta=  +21.65 ms ( +0.89%)
+T4 llama3.2-3b  s=512  TPOT(median)       f32=    22.22+-  0.18 q80=    22.77+-  0.52 delta=   +0.55 ms ( +2.49%)
+T4 llama3.2-3b  s=512  P95 ITL            f32=    23.21+-  0.19 q80=    23.57+-  0.42 delta=   +0.36 ms ( +1.53%)
+T4 llama3.2-3b  s=512  ppSend/fwd         f32=     0.08+-  0.00 q80=     0.05+-  0.00 delta=   -0.03 ms (-35.48%)
+T4 llama3.2-3b  s=512  ppRecv/fwd         f32=    20.12+-  1.31 q80=    20.19+-  0.88 delta=   +0.08 ms ( +0.38%)
+
+T4 llama3.2-3b  s=2048 TTFT(load+prefill) f32= 21562.35+-1809.71 q80= 23398.32+-825.28 delta=+1835.98 ms ( +8.51%)
+T4 llama3.2-3b  s=2048 Prefill(steady)    f32= 11858.93+-125.12 q80= 11852.07+- 40.17 delta=   -6.86 ms ( -0.06%)
+T4 llama3.2-3b  s=2048 TPOT(median)       f32=    28.56+-  1.07 q80=    28.32+-  0.43 delta=   -0.24 ms ( -0.85%)
+T4 llama3.2-3b  s=2048 P95 ITL            f32=    34.00+-  0.99 q80=    34.95+-  0.27 delta=   +0.95 ms ( +2.79%)
+T4 llama3.2-3b  s=2048 ppSend/fwd         f32=     0.12+-  0.00 q80=     0.08+-  0.01 delta=   -0.04 ms (-31.21%)
+T4 llama3.2-3b  s=2048 ppRecv/fwd         f32=    50.55+-  1.71 q80=    49.87+-  0.16 delta=   -0.69 ms ( -1.36%)
+
+T4 qwen3-8b     s=512  TTFT(load+prefill) f32=  9441.04+-210.32 q80=  9313.46+- 19.28 delta= -127.58 ms ( -1.35%)
+T4 qwen3-8b     s=512  Prefill(steady)    f32=  4749.23+- 68.20 q80=  4755.26+- 85.76 delta=   +6.02 ms ( +0.13%)
+T4 qwen3-8b     s=512  TPOT(median)       f32=    32.89+-  0.55 q80=    32.86+-  0.45 delta=   -0.04 ms ( -0.11%)
+T4 qwen3-8b     s=512  P95 ITL            f32=    37.94+-  0.48 q80=    37.79+-  0.52 delta=   -0.15 ms ( -0.39%)
+T4 qwen3-8b     s=512  ppSend/fwd         f32=     0.09+-  0.00 q80=     0.06+-  0.00 delta=   -0.03 ms (-31.78%)
+T4 qwen3-8b     s=512  ppRecv/fwd         f32=    34.67+-  0.16 q80=    34.59+-  0.11 delta=   -0.09 ms ( -0.25%)
+
+T4 qwen3-8b     s=2048 TTFT(load+prefill) f32= 32770.71+-1547.36 q80= 32104.65+-322.77 delta= -666.06 ms ( -2.03%)
+T4 qwen3-8b     s=2048 Prefill(steady)    f32= 24078.54+-298.01 q80= 24095.72+-331.54 delta=  +17.18 ms ( +0.07%)
+T4 qwen3-8b     s=2048 TPOT(median)       f32=    47.48+-  0.13 q80=    47.60+-  0.12 delta=   +0.12 ms ( +0.26%)
+T4 qwen3-8b     s=2048 P95 ITL            f32=    56.52+-  0.37 q80=    56.14+-  0.64 delta=   -0.38 ms ( -0.67%)
+T4 qwen3-8b     s=2048 ppSend/fwd         f32=     0.15+-  0.01 q80=     0.08+-  0.00 delta=   -0.07 ms (-45.60%)
+T4 qwen3-8b     s=2048 ppRecv/fwd         f32=    95.01+-  0.61 q80=    94.87+-  0.52 delta=   -0.14 ms ( -0.14%)
+
+3. 5-Node Edge (Jetson + ROG) Latency (2 interleaved repeats, mean [r1, r2])
+--------------------------------------------------------------------------------------
+Edge wired       llama3.2-3b  TTFT(load+prefill) f32=20211.99 [20437.9/19986.1]  q80=19859.76 [19969.8/19749.7]  delta= -352.23 ms ( -1.74%)
+Edge wired       llama3.2-3b  Prefill(steady)    f32=13822.04 [13831.1/13813.0]  q80=13665.72 [13696.7/13634.7]  delta= -156.33 ms ( -1.13%)
+Edge wired       llama3.2-3b  TPOT(median)       f32=  115.52 [115.6/115.4]  q80=  111.89 [112.2/111.6]  delta=   -3.63 ms ( -3.14%)
+Edge wired       llama3.2-3b  P95 ITL            f32=  144.71 [148.5/141.0]  q80=  141.56 [140.2/142.9]  delta=   -3.15 ms ( -2.18%)
+Edge wired       llama3.2-3b  ppSend/fwd         f32=    0.12 [0.1/0.1]  q80=    0.09 [0.1/0.1]  delta=   -0.03 ms (-26.40%)
+Edge wired       llama3.2-3b  ppRecv/fwd         f32=  113.23 [114.5/111.9]  q80=  110.67 [110.0/111.3]  delta=   -2.56 ms ( -2.27%)
+
+Edge wired       qwen3-8b     TTFT(load+prefill) f32=39545.33 [40427.4/38663.2]  q80=36894.87 [34965.8/38823.9]  delta=-2650.45 ms ( -6.70%)
+Edge wired       qwen3-8b     Prefill(steady)    f32=32998.60 [33917.8/32079.4]  q80=30793.63 [28799.6/32787.6]  delta=-2204.97 ms ( -6.68%)
+Edge wired       qwen3-8b     TPOT(median)       f32=  177.30 [144.5/210.1]  q80=  152.41 [155.8/149.0]  delta=  -24.89 ms (-14.04%)
+Edge wired       qwen3-8b     P95 ITL            f32=  216.97 [171.0/263.0]  q80=  199.78 [213.9/185.7]  delta=  -17.19 ms ( -7.92%)
+Edge wired       qwen3-8b     ppSend/fwd         f32=    0.77 [0.5/1.0]  q80=    0.17 [0.1/0.2]  delta=   -0.60 ms (-78.05%)
+Edge wired       qwen3-8b     ppRecv/fwd         f32=  363.00 [363.5/362.5]  q80=  334.31 [325.0/343.6]  delta=  -28.69 ms ( -7.90%)
+
+Edge hybrid_wifi llama3.2-3b  TTFT(load+prefill) f32=26519.59 [26329.3/26709.9]  q80=24810.14 [25182.9/24437.3]  delta=-1709.45 ms ( -6.45%)
+Edge hybrid_wifi llama3.2-3b  Prefill(steady)    f32=19829.13 [19248.5/20409.7]  q80=18018.41 [18323.0/17713.8]  delta=-1810.73 ms ( -9.13%)
+Edge hybrid_wifi llama3.2-3b  TPOT(median)       f32=  124.71 [99.6/149.8]  q80=  114.98 [93.2/136.7]  delta=   -9.73 ms ( -7.80%)
+Edge hybrid_wifi llama3.2-3b  P95 ITL            f32=  164.65 [134.5/194.8]  q80=  199.12 [128.2/270.0]  delta=  +34.47 ms (+20.94%)
+Edge hybrid_wifi llama3.2-3b  ppSend/fwd         f32=    0.55 [0.5/0.6]  q80=    0.46 [0.2/0.7]  delta=   -0.09 ms (-16.91%)
+Edge hybrid_wifi llama3.2-3b  ppRecv/fwd         f32=  140.23 [129.2/151.3]  q80=  126.77 [120.4/133.2]  delta=  -13.46 ms ( -9.60%)
+
+Edge hybrid_wifi qwen3-8b     TTFT(load+prefill) f32=47938.85 [45536.4/50341.3]  q80=40359.59 [38551.6/42167.6]  delta=-7579.26 ms (-15.81%)
+Edge hybrid_wifi qwen3-8b     Prefill(steady)    f32=40852.10 [38721.3/42982.9]  q80=32861.60 [30903.5/34819.7]  delta=-7990.50 ms (-19.56%)
+Edge hybrid_wifi qwen3-8b     TPOT(median)       f32=  181.96 [173.9/190.0]  q80=  216.93 [184.5/249.3]  delta=  +34.97 ms (+19.22%)
+Edge hybrid_wifi qwen3-8b     P95 ITL            f32=  240.67 [206.9/274.5]  q80=  448.83 [227.3/670.3]  delta= +208.16 ms (+86.49%)
+Edge hybrid_wifi qwen3-8b     ppSend/fwd         f32=    1.22 [1.2/1.2]  q80=    0.93 [0.4/1.5]  delta=   -0.29 ms (-23.73%)
+Edge hybrid_wifi qwen3-8b     ppRecv/fwd         f32=  431.88 [409.9/453.9]  q80=  383.17 [357.7/408.7]  delta=  -48.72 ms (-11.28%)
+
+4. Quantization & Dequantization Op Timing (EDGEVISOR_PP_OP_TIMING=1)
+--------------------------------------------------------------------------------------
+4xT4  llama3.2-3b  f32 out: 294 casts  30928 us ( 105.2 us/cast,   966.5 us/fwd sum) | in:   0 casts      0 us (   n/a us/cast,     0.0 us/fwd sum)
+      node=0 t4:0          quant=99.4 us/cast  dequant=- us/cast
+      node=1 t4:1          quant=108.1 us/cast  dequant=- us/cast
+      node=2 t4:2          quant=108.1 us/cast  dequant=- us/cast
+      node=3 t4:3          quant=0.0 us/cast  dequant=- us/cast
+4xT4  llama3.2-3b  q80 out: 294 casts  20174 us (  68.6 us/cast,   630.4 us/fwd sum) | in: 294 casts  36653 us ( 124.7 us/cast,  1145.4 us/fwd sum)
+      node=0 t4:0          quant=59.7 us/cast  dequant=- us/cast
+      node=1 t4:1          quant=73.4 us/cast  dequant=126.52 us/cast
+      node=2 t4:2          quant=72.7 us/cast  dequant=116.449 us/cast
+      node=3 t4:3          quant=0.0 us/cast  dequant=131.041 us/cast
+4xT4  qwen3-8b     f32 out: 294 casts  37746 us ( 128.4 us/cast,  1179.6 us/fwd sum) | in:   0 casts      0 us (   n/a us/cast,     0.0 us/fwd sum)
+      node=0 t4:0          quant=120.1 us/cast  dequant=- us/cast
+      node=1 t4:1          quant=132.8 us/cast  dequant=- us/cast
+      node=2 t4:2          quant=132.3 us/cast  dequant=- us/cast
+      node=3 t4:3          quant=0.0 us/cast  dequant=- us/cast
+4xT4  qwen3-8b     q80 out: 294 casts  32410 us ( 110.2 us/cast,  1012.8 us/fwd sum) | in: 294 casts  40489 us ( 137.7 us/cast,  1265.3 us/fwd sum)
+      node=0 t4:0          quant=111.8 us/cast  dequant=- us/cast
+      node=1 t4:1          quant=109.2 us/cast  dequant=134.857 us/cast
+      node=2 t4:2          quant=109.6 us/cast  dequant=137.459 us/cast
+      node=3 t4:3          quant=0.0 us/cast  dequant=140.837 us/cast
+Edge  llama3.2-3b  f32 out: 176 casts 140171 us ( 796.4 us/cast,  8760.7 us/fwd sum) | in:   0 casts      0 us (   n/a us/cast,     0.0 us/fwd sum)
+      node=0 rog:vulkan    quant=239.6 us/cast  dequant=- us/cast
+      node=1 nano2:cuda    quant=1073.1 us/cast  dequant=- us/cast
+      node=2 nx1:cuda      quant=780.0 us/cast  dequant=- us/cast
+      node=3 nano1:cuda    quant=1093.0 us/cast  dequant=- us/cast
+      node=4 nx2:cuda      quant=0.0 us/cast  dequant=- us/cast
+Edge  llama3.2-3b  q80 out: 176 casts 115440 us ( 655.9 us/cast,  7215.0 us/fwd sum) | in: 176 casts 275571 us (1565.7 us/cast, 17223.2 us/fwd sum)
+      node=0 rog:vulkan    quant=255.5 us/cast  dequant=- us/cast
+      node=1 nano2:cuda    quant=980.2 us/cast  dequant=1646.159 us/cast
+      node=2 nx1:cuda      quant=750.0 us/cast  dequant=1622.864 us/cast
+      node=3 nano1:cuda    quant=637.9 us/cast  dequant=1490.795 us/cast
+      node=4 nx2:cuda      quant=0.0 us/cast  dequant=1503.159 us/cast
+Edge  qwen3-8b     f32 out: 132 casts  28173 us ( 213.4 us/cast,  1760.8 us/fwd sum) | in:   0 casts      0 us (   n/a us/cast,     0.0 us/fwd sum)
+      node=0 nx1:cuda      quant=134.6 us/cast  dequant=- us/cast
+      node=1 nx2:cuda      quant=152.2 us/cast  dequant=- us/cast
+      node=2 rog:vulkan    quant=405.4 us/cast  dequant=- us/cast
+      node=3 nano1:cuda    quant=161.5 us/cast  dequant=- us/cast
+      node=4 nano2:cuda    quant=0.0 us/cast  dequant=- us/cast
+Edge  qwen3-8b     q80 out: 132 casts  21229 us ( 160.8 us/cast,  1326.8 us/fwd sum) | in: 132 casts  95762 us ( 725.5 us/cast,  5985.1 us/fwd sum)
+      node=0 nx1:cuda      quant=102.5 us/cast  dequant=- us/cast
+      node=1 nx2:cuda      quant=92.3 us/cast  dequant=879.848 us/cast
+      node=2 rog:vulkan    quant=347.0 us/cast  dequant=401.061 us/cast
+      node=3 nano1:cuda    quant=101.6 us/cast  dequant=817.879 us/cast
+      node=4 nano2:cuda    quant=0.0 us/cast  dequant=803.091 us/cast
+
+5. Numerical Quality & PP Boundary Placement (4xT4, seq=1024, 64 eval tokens)
+--------------------------------------------------------------------------------------
+llama3.2-3b  even   f32 PPL=  3.8557 ( +0.00% vs even_f32)  MSE=0.000000e+00  cos=1.00000000  KL=0.000000e+00  top1=1.0000 (64/64)  prefix=372
+llama3.2-3b  uneven f32 PPL=  3.8557 ( +0.00% vs even_f32)  MSE=0.000000e+00  cos=1.00000000  KL=0.000000e+00  top1=1.0000 (64/64)  prefix=372
+llama3.2-3b  even   q80 PPL=  3.8631 ( +0.19% vs even_f32)  MSE=4.005474e-03  cos=0.99966036  KL=2.094037e-04  top1=1.0000 (64/64)  prefix=119
+llama3.2-3b  uneven q80 PPL=  3.8495 ( -0.16% vs even_f32)  MSE=3.747470e-03  cos=0.99968113  KL=1.918259e-04  top1=0.9844 (63/64)  prefix=372
+qwen3-8b     even   f32 PPL= 15.2629 ( +0.00% vs even_f32)  MSE=0.000000e+00  cos=1.00000000  KL=0.000000e+00  top1=1.0000 (64/64)  prefix=329
+qwen3-8b     uneven f32 PPL= 15.2629 ( +0.00% vs even_f32)  MSE=0.000000e+00  cos=1.00000000  KL=0.000000e+00  top1=1.0000 (64/64)  prefix=329
+qwen3-8b     even   q80 PPL= 14.9902 ( -1.79% vs even_f32)  MSE=2.512948e-02  cos=0.99953553  KL=2.022117e-03  top1=0.9531 (61/64)  prefix=329
+qwen3-8b     uneven q80 PPL= 15.0024 ( -1.71% vs even_f32)  MSE=2.349241e-02  cos=0.99956584  KL=4.240154e-03  top1=0.9688 (62/64)  prefix=246
+
+6. Online Migration (M1) & Dropout/Rejoin (M2)
+--------------------------------------------------------------------------------------
+T4-M1 f32 rc=0 layers=7|8 recover=ok|ok stall=52.53ms TPOT 17.45->18.18 (+0.72) B/tok=12288 exact_vs_other=1 (607 chars)
+T4-M1 q80 rc=0 layers=7|8 recover=ok|ok stall=52.42ms TPOT 17.93->18.51 (+0.58) B/tok=3264 exact_vs_other=0 (65 chars)
+T4-M2 f32 rc=0 kill@47 rejoin@64 catchup=1/10 takeover=150.9ms rejoin=2412.9ms TPOT 17.98->21.40 B/tok=12288 exact=1 (686 chars)
+T4-M2 q80 rc=0 kill@45 rejoin@65 catchup=1/10 takeover=150.7ms rejoin=2410.0ms TPOT 18.62->19.62 B/tok=3264 exact=0 (336 chars)
+Edge-M1 f32 rc=0 layers=8|7 (CUDA<->Vulkan) recover=ok|ok stall=0.080ms TPOT 66.38->70.74 (+4.36) B/tok=12288 exact_vs_f32=1 (318 chars)
+Edge-M1 q80 rc=0 layers=8|7 (CUDA<->Vulkan) recover=ok|ok stall=0.107ms TPOT 66.54->70.92 (+4.38) B/tok=3264 exact_vs_f32=1 (318 chars)
