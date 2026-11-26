@@ -1076,7 +1076,34 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
         // whole-segment shadow total, so this side stays out of it entirely.
         const bool backendTimesOps =
             timingDevice != nullptr && timingDevice->kvOpTimingPerOpInBackend();
-        if (kvTiming != nullptr && isThread0) {
+        // PP activation casts have their own account and their own bracket, and
+        // they are not KV ops. They are resolved first so that turning on
+        // EDGEVISOR_KV_OP_TIMING (which also enables the PP counters) does not
+        // silently drop them: a pp_cast_* is never a KV op, so the two branches
+        // below can never both claim the same step.
+        //
+        // `backendTimesOps` deliberately does not gate this. It exists because a
+        // self-timing backend charges a whole *multi-op* segment to op 0; the PP
+        // segments hold exactly one op each (plus a sync), so bracketing the
+        // executor step measures precisely that cast on every backend.
+        const bool ppCastSeg =
+            (context != nullptr && context->nodeConfig != nullptr &&
+             step->segmentIndex < context->nSegments &&
+             context->nodeConfig->segments[step->segmentIndex].nOps == 1u);
+        const bool ppCastOp = ppTiming != nullptr && isThread0 &&
+            ppCastSeg && isPpCastTimedOp(step->opConfig);
+        if (ppCastOp) {
+            // One op wide: quantize on the sender, dequantize on the receiver,
+            // once per token per boundary. `synchronize()` is the general device
+            // fence (not KV-specific), so this works for CPU, CUDA and Vulkan.
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long startUs = kvTimingNowUs();
+            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
+            if (nameHas(step->opConfig->name, "pp_cast_out")) ppTiming->notePpQuant(elapsedUs);
+            else ppTiming->notePpDequant(elapsedUs);
+        } else if (kvTiming != nullptr && isThread0) {
             const NnByte role = (context->segmentRuntimeRoles != nullptr &&
                                  step->segmentIndex < context->nSegments)
                 ? context->segmentRuntimeRoles[step->segmentIndex] : SEG_ROLE_UNGUARDED;
@@ -1104,17 +1131,6 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
             } else {
                 step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
             }
-        } else if (ppTiming != nullptr && isThread0 && !backendTimesOps && isPpCastTimedOp(step->opConfig)) {
-            // The PP wire cast is not a KV op, so it has its own bracket. It is
-            // only ever one op wide: quantize on the sender, dequantize on the
-            // receiver, once per token per boundary.
-            if (timingDevice != nullptr) timingDevice->synchronize();
-            const unsigned long long startUs = kvTimingNowUs();
-            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
-            if (timingDevice != nullptr) timingDevice->synchronize();
-            const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
-            if (nameHas(step->opConfig->name, "pp_cast_out")) ppTiming->notePpQuant(elapsedUs);
-            else ppTiming->notePpDequant(elapsedUs);
         } else {
             step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
         }
