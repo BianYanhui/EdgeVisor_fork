@@ -7678,6 +7678,15 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
     // replacing it, so an FP32-vs-mixed comparison stays readable.
     const bool mixedKv = shape.shadowKvType != (unsigned)F_32 || shape.kvFloatType != (unsigned)F_32;
     std::vector<unsigned> mixedCaps(plan->nStages, 0u);
+    // The F32 baseline for the same stage: identical primary residency, but the
+    // shadow copy priced at F_32 instead of shape.shadowKvType. That is the
+    // comparison the mixed line exists to make ("the same spare memory buys
+    // more redundant layers"), and it is only honest if the primary is held
+    // constant -- pricing it off the resident cap would let a Q4 primary inflate
+    // the F32 figure and hide the gain entirely.
+    std::vector<unsigned> fp32ShadowCaps(plan->nStages, 0u);
+    ModelShape f32ShadowShape = shape;
+    f32ShadowShape.shadowKvType = (unsigned)F_32;
     if (mixedKv) {
         for (NnUint s = 0u; s < plan->nStages; ++s) {
             unsigned long long freeBytes = 0ull;
@@ -7706,6 +7715,8 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
             }
             mixedCaps[s] = freeBytes > 0ull
                 ? estimateShadowCapWithPrecision(freeBytes, primary[s], shape) : 0u;
+            fp32ShadowCaps[s] = freeBytes > 0ull
+                ? estimateShadowCapWithPrecision(freeBytes, primary[s], f32ShadowShape) : 0u;
         }
         std::printf("shadow-cap-mixed: primary=%s shadow=%s fp32_equiv_ratio=",
             floatTypeToString((NnFloatType)shape.kvFloatType),
@@ -7717,8 +7728,8 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
         std::printf("primary=%.3f shadow=%.3f", fp32PerLayer > 0.0 ? primaryPerLayer / fp32PerLayer : 0.0,
             fp32PerLayer > 0.0 ? shadowPerLayer / fp32PerLayer : 0.0);
         for (NnUint s = 0u; s < plan->nStages; ++s) {
-            const unsigned fp32Cap = caps[s] > primary[s] ? caps[s] - primary[s] : 0u;
-            std::printf(" %u shadow_mem_cap=%u fp32=%u", (unsigned)s, mixedCaps[s], fp32Cap);
+            std::printf(" %u shadow_mem_cap=%u fp32=%u",
+                (unsigned)s, mixedCaps[s], fp32ShadowCaps[s]);
         }
         std::printf("\n");
         std::fflush(stdout);
@@ -9155,12 +9166,18 @@ void maybeRejoinDroppedDevice(AppInferenceContext *context, NnUint position) {
     }
 
     if (g_dropped.rejoinPhase == REJOIN_WEIGHTS) {
+        // Wait for the joining worker's "weights loaded" ack without ever
+        // consuming a byte that is not that ack. The other stages keep
+        // decoding during the reload, so their stage-speed frames arrive on
+        // these sockets first. Reading a fixed four bytes here used to eat a
+        // frame header whenever one was queued, after which every later frame
+        // read saw "Invalid worker frame magic or version" and the run died
+        // right after the rejoin. tryConsumeAck() only consumes a real ACK
+        // word, so anything else stays in the stream for its own reader.
         bool ready = false;
         try {
-            NnUint ack = 0u;
-            if (!network->tryPeekWithMaxAttempts(workerIndex, &ack, sizeof(ack), 1ul)) return;
-            network->readAck(workerIndex);
-            ready = true;
+            skipWorkerFrames(network, workerIndex);
+            ready = network->tryConsumeAck(workerIndex);
         } catch (const std::exception &err) {
             std::printf("⚠️  [pool] weight ack failed for %s:%d: %s\n", host, port, err.what());
             std::fflush(stdout);
