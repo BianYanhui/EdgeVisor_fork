@@ -1461,6 +1461,13 @@ NnUint NnVulkanDevice::maxNThreads() {
     return nThreads == 0u ? 1u : nThreads;
 }
 
+void NnVulkanDevice::synchronize() {
+    // Wait on the compute queue rather than the whole device: that is where
+    // every segment's command buffer is submitted, and it is the narrowest
+    // fence that still makes a bracketed op's kernels complete.
+    context.queue.waitIdle();
+}
+
 NnDeviceSegment *NnVulkanDevice::createSegment(NnUint segmentIndex) {
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
     return new NnVulkanDeviceSegment(this, &context, &copier, &bufferFactory, &data, netConfig, segmentIndex, segmentConfig, netExecution);
@@ -1722,6 +1729,7 @@ static const char *getShaderFileName(const NnOpCode opCode, const NnOpQuantType 
     if (opCode == OP_CAST) {
         if (quantType == F32_F32_F32) return "cast-forward-f32-f32.spv";
         if (quantType == F32_F32_Q80) return "cast-forward-f32-q80.spv";
+        if (quantType == Q80_Q80_F32) return "cast-forward-q80-f32.spv";
     }
     if (opCode == OP_REPEAT_Z) {
         if (quantType == F32_F32_Q80) return "repeatz-forward-f32-q80.spv";
@@ -2078,6 +2086,11 @@ static NnUint resolveShaderNumberOfWorkGroupsX(const NnOpConfig *opConfig, const
     ) {
         if (outputSize.floatType == F_Q80) {
             return outputSize.x / Q80_BLOCK_SIZE;
+        } else if (inputSize.floatType == F_Q80) {
+            // Q80 -> F32 (pp_cast_in): one workgroup per input block, and input
+            // and output describe the same 32 channels, so this equals
+            // outputSize.x / Q80_BLOCK_SIZE.
+            return inputSize.x / Q80_BLOCK_SIZE;
         } else {
             constexpr NnUint chunkSize = 4u; // Shader constant
             return outputSize.x / chunkSize;

@@ -50,6 +50,22 @@ struct NnKvOpTiming {
     // the same as "ran and never finished".
     std::atomic<unsigned long long> shadowAttempted{0};
     std::atomic<unsigned long long> shadowCompleted{0};
+    // PP activation quantization (pp_cast_out) / dequantization (pp_cast_in)
+    // accounted separately, because they are the cost the Q80 wire format adds
+    // to the stage boundary. Collected only when the PP timing env var is set.
+    std::atomic<unsigned long long> ppQuantCount{0};
+    std::atomic<unsigned long long> ppQuantUs{0};
+    std::atomic<unsigned long long> ppDequantCount{0};
+    std::atomic<unsigned long long> ppDequantUs{0};
+
+    void notePpQuant(unsigned long long us) {
+        ppQuantCount.fetch_add(1u, std::memory_order_relaxed);
+        ppQuantUs.fetch_add(us, std::memory_order_relaxed);
+    }
+    void notePpDequant(unsigned long long us) {
+        ppDequantCount.fetch_add(1u, std::memory_order_relaxed);
+        ppDequantUs.fetch_add(us, std::memory_order_relaxed);
+    }
 
     void noteShift(bool shadow, unsigned long long us) {
         if (shadow) shiftShadowUs.fetch_add(us, std::memory_order_relaxed);
@@ -127,6 +143,13 @@ public:
     // for. The executor calls this exclusively when kvOpTimingEnabled_ is set,
     // which keeps every normal run's asynchronous path untouched.
     virtual void syncForTiming() {}
+
+    // Blocks until every kernel already issued on this device has finished.
+    // Unlike syncForTiming() this is a general telemetry hook: the executor uses
+    // it to bracket the PP quantization / dequantization ops when
+    // EDGEVISOR_PP_OP_TIMING (or the legacy EDGEVISOR_KV_OP_TIMING) is set. The
+    // default is a no-op, so a host backend keeps its synchronous behaviour.
+    virtual void synchronize() {}
 
     // True when this backend executes a whole segment inside one forward()
     // call (CUDA does: only opIndex 0 does any work) and therefore has to time
@@ -270,6 +293,10 @@ typedef struct {
     // Exact KV op timing block (EDGEVISOR_KV_OP_TIMING only). Null in a normal
     // run, so the execute path can branch on it without any other bookkeeping.
     NnKvOpTiming *kvOpTiming;
+    // PP activation timing block (EDGEVISOR_PP_OP_TIMING only). Usually the same
+    // struct as kvOpTiming, but published independently so one switch does not
+    // imply the other.
+    NnKvOpTiming *ppOpTiming;
     // Set when one device owns every segment on this node (see NnExecutor's
     // residencyDevice); the executor threads use it to invalidate device pipes
     // after each sync step. `residencyStage` is this node's stage from the
@@ -352,6 +379,14 @@ private:
     // sample and no device sync at all.
     bool kvOpTimingEnabled_;
     NnKvOpTiming kvOpTiming_;
+    // PP activation op timing. Same opt-in shape as the KV block: read once in
+    // the constructor, and when false the execute path does not synchronize any
+    // device or sample a clock for a PP cast.
+    bool ppOpTimingEnabled_;
+    // Wire activation type of this node's PP graph (F_32 when it has no PP hop).
+    NnFloatType ppWireFloatType_;
+    // True when this node's graph carries a SYNC_PP_SEND or SYNC_PP_RECV step.
+    bool hasPpHop_;
     NnBubbleShadowStats runBubbleShadowRedundantInternal(NnUint budgetUs, bool allowWhileRunning);
     NnBubbleShadowStats runBubbleShadowRedundantChunk(NnUint budgetUs, bool allowWhileRunning);
     bool isRedundantLayerActive(NnUint layerIndex) const;
@@ -445,6 +480,21 @@ public:
     // One [kv-perf] line for this node. No-op unless the timing env var is set,
     // so end-of-run reporting costs nothing in a normal run.
     void logKvPerf() const;
+    // --- PP activation op timing (EDGEVISOR_PP_OP_TIMING) -------------------
+    // The same NnKvOpTiming block carries the PP quant/dequant counters; this is
+    // the flag that decides whether they are collected at all. Set by
+    // EDGEVISOR_PP_OP_TIMING=1, or implicitly by EDGEVISOR_KV_OP_TIMING=1 so a
+    // run asking for exact op timing gets the PP numbers too.
+    bool ppOpTimingEnabled() const { return ppOpTimingEnabled_; }
+    // One [pp-perf] line for this node. No-op unless PP timing is on.
+    void logPpPerf() const;
+    // Activation wire format this node's graph was built for, for the [pp-comm]
+    // line. Derived from the PP send/receive pipe size, so it stays correct even
+    // on a worker that only learned the precision from the bootstrap.
+    NnFloatType ppWireFloatType() const { return ppWireFloatType_; }
+    // True when this node's graph carries a PP handoff, which is what makes a
+    // [pp-comm] line meaningful for it.
+    bool hasPpHop() const { return hasPpHop_; }
     NnUint nodeIndex() const { return nodeConfig != nullptr ? nodeConfig->nodeIndex : 0u; }
     NnUint getTotalTime(NnExecutorStepType type);
 };

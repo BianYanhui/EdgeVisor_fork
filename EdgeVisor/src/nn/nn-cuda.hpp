@@ -197,7 +197,7 @@ public:
     void readPipe(NnUint pipeIndex, NnByte *data, NnSize offset, NnSize nBytes);
     void writeBuffer(NnUint bufferIndex, const NnByte *data, NnSize offset, NnSize nBytes);
     void readBuffer(NnUint bufferIndex, NnByte *data, NnSize offset, NnSize nBytes);
-    void synchronize();
+    void synchronize() override;
 
     // --- Exact KV op timing (EDGEVISOR_KV_OP_TIMING only) -------------------
     // A stream synchronize is the only way to bracket a kernel on the host, so

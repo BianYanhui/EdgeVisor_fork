@@ -147,6 +147,10 @@ public:
     unsigned int getLastPlanCmdSeqEmitted() const { return lastPlanCmdSeqEmitted.load(std::memory_order_acquire); }
     void setLastPlanCmdSeqEmitted(unsigned int s) { lastPlanCmdSeqEmitted.store(s, std::memory_order_release); }
     NnUint getNodeIndex() const { return nodeConfig ? nodeConfig->nodeIndex : 0u; }
+    // Telemetry hook: blocks until the compute queue is idle, so an op bracketed
+    // by two calls measures GPU work rather than just its command-buffer submit.
+    // Only used by the [pp-perf] path, which is off unless asked for.
+    void synchronize() override;
     bool convertKvBufferPair(
         NnUint kBufferIndex,
         NnUint vBufferIndex,

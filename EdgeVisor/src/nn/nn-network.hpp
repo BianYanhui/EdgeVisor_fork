@@ -205,6 +205,14 @@ private:
     std::atomic<std::uint64_t> commWriteManyCalls{0};
     std::atomic<std::uint64_t> commReadManyCalls{0};
     std::atomic<std::uint64_t> commSyncSteps{0};
+    // PP activation wire traffic. Counted only when a hop actually hands bytes
+    // to the network (sendPpToNext / recvPpFromPrev), so a non-PP run pays two
+    // relaxed atomic adds per token at most. `wireBytes` is the byte count the
+    // graph put on the wire, which is what makes the FP32 vs Q80 ratio visible.
+    std::atomic<std::uint64_t> ppSendCalls_{0};
+    std::atomic<std::uint64_t> ppSendWireBytes_{0};
+    std::atomic<std::uint64_t> ppRecvCalls_{0};
+    std::atomic<std::uint64_t> ppRecvWireBytes_{0};
 
     // Delivery probe state. The dead stage's successor answers the question on
     // its own stream; the root records that answer instead of guessing.
@@ -298,9 +306,41 @@ public:
     void saveLastPpActivation(const void *data, NnSize size);
     void noteLastPpActivation(const void *data, NnSize size) { saveLastPpActivation(data, size); }
     bool hasLastPpActivation() const { return !lastPpActivation_.empty(); }
+    // PP activation wire accounting (see ppSendCalls_). Reset by resetStats()
+    // alongside the general comm counters.
+    struct NnPpCommStats {
+        unsigned long long sendCalls;
+        unsigned long long sendWireBytes;
+        unsigned long long recvCalls;
+        unsigned long long recvWireBytes;
+    };
+    NnPpCommStats getPpCommStats() const {
+        NnPpCommStats stats;
+        stats.sendCalls = ppSendCalls_.load(std::memory_order_relaxed);
+        stats.sendWireBytes = ppSendWireBytes_.load(std::memory_order_relaxed);
+        stats.recvCalls = ppRecvCalls_.load(std::memory_order_relaxed);
+        stats.recvWireBytes = ppRecvWireBytes_.load(std::memory_order_relaxed);
+        return stats;
+    }
+    void resetPpCommStats() {
+        ppSendCalls_.store(0u, std::memory_order_relaxed);
+        ppSendWireBytes_.store(0u, std::memory_order_relaxed);
+        ppRecvCalls_.store(0u, std::memory_order_relaxed);
+        ppRecvWireBytes_.store(0u, std::memory_order_relaxed);
+    }
     // A downstream stage says it lacks this position. Recorded by the worker
     // frame pump on the root, consumed by the next delivery probe.
     void notePpDeliveryNeed(NnUint position, NnUint deadNode, NnUint sourceNode);
+    // PP activation wire accounting, called by sendPpToNext / recvPpFromPrev
+    // after the hop succeeds. Two relaxed atomics, no clock, no allocation.
+    void notePpSendWire(NnSize nBytes) {
+        ppSendCalls_.fetch_add(1u, std::memory_order_relaxed);
+        ppSendWireBytes_.fetch_add((std::uint64_t)nBytes, std::memory_order_relaxed);
+    }
+    void notePpRecvWire(NnSize nBytes) {
+        ppRecvCalls_.fetch_add(1u, std::memory_order_relaxed);
+        ppRecvWireBytes_.fetch_add((std::uint64_t)nBytes, std::memory_order_relaxed);
+    }
     void setPpDeliveryHaveHook(NnPpDeliveryHaveFn fn, void *context);
     // Lets the app decode a queued frame's position without consuming it, so a
     // stale frame from an earlier token is not mistaken for HAVE.

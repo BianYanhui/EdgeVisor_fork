@@ -121,6 +121,12 @@ public:
     NnFloatType shadowKvType;
     bool kvFloatTypeExplicit;
     bool shadowKvTypeExplicit;
+    // PP activation precision (--pp-float-type / EDGEVISOR_PP_FLOAT_TYPE).
+    // F_32 keeps the stage handoff at FP32; F_Q80 puts a Q80 activation on the
+    // wire. ppFloatTypeExplicit records that the run named it, so the bootstrap
+    // and the env round-trip do not overwrite the choice.
+    NnFloatType ppFloatType;
+    bool ppFloatTypeExplicit;
 
     // worker
     NnUint port;
@@ -572,10 +578,14 @@ typedef struct {
     // its K/V caches differently from the root's.
     NnUint kvFloatType;
     NnUint shadowKvType;
+    // PP activation precision (NnFloatType as NnUint). The worker rebuilds the
+    // same X_PP pipe and pp_cast_out/pp_cast_in segments the root did, so the
+    // bootstrap has to carry the choice with the graph.
+    NnUint ppFloatType;
 } LlmBootstrapPacket;
 
 static constexpr NnUint LLM_BOOTSTRAP_MAGIC = 0x4d424c44u; // 'DLBM' little-endian
-static constexpr NnUint LLM_BOOTSTRAP_VERSION = 16u;
+static constexpr NnUint LLM_BOOTSTRAP_VERSION = 17u;
 
 static constexpr NnUint LLM_SAMPLED_TOKEN_MAGIC = 0x4b545344u; // 'DSTK' little-endian
 static constexpr NnUint LLM_SAMPLED_TOKEN_VERSION = 1u;

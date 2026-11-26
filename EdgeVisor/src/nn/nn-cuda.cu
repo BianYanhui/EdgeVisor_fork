@@ -826,6 +826,33 @@ __global__ static void mergeSumF32Kernel(
     out[x] = s;
 }
 
+/* Q80 -> F32, the mirror of q80QuantizeKernel. One warp per 32-element block
+ * again, so each lane dequantizes exactly one element of its block and reads
+ * the fp16 scale once. `offset` indexes the FP32 side (elements) and `len` is
+ * the FP32 extent of the view; both are 32-aligned by validateQ80View(). */
+__global__ static void q80DequantizeKernel(
+    const NnByte *inputBase,
+    NnPointerLayout input,
+    NnByte *outputBase,
+    NnPointerLayout output,
+    NnUint offset,
+    NnUint len,
+    NnUint batchSize) {
+    const NnUint blocksPerRow = len / Q80_BLOCK_SIZE;
+    const NnSize totalBlocks = (NnSize)input.logicalSize.z * batchSize * blocksPerRow;
+    const NnUint lane = threadIdx.x & 31u;
+    const NnSize blockIndex = ((NnSize)blockIdx.x * blockDim.x + threadIdx.x) >> 5u;
+    if (blockIndex >= totalBlocks) return;
+    const NnUint b = (NnUint)(blockIndex % blocksPerRow);
+    NnSize t = blockIndex / blocksPerRow;
+    const NnUint y = (NnUint)(t % batchSize);
+    const NnUint z = (NnUint)(t / batchSize);
+    const NnBlockQ80 *in = (const NnBlockQ80 *)cudaRowBase((NnByte *)inputBase, input, z, y)
+        + (offset / Q80_BLOCK_SIZE) + b;
+    float *out = (float *)cudaRowBase(outputBase, output, z, y) + offset + b * Q80_BLOCK_SIZE;
+    out[lane] = (float)in->qs[lane] * cudaHalfBitsToFloat(in->d);
+}
+
 __global__ static void q80QuantizeKernel(
     const NnByte *inputBase,
     NnPointerLayout input,
@@ -4146,6 +4173,23 @@ void NnCudaDeviceSegment::executeOp(NnUint opIndex, NnUint batchSize) {
                 if (totalBlocks != 0u) {
                     /* One warp per 32-element block, so one thread per element. */
                     q80QuantizeKernel<<<cudaBlocks(totalBlocks * 32u, elementwiseBlock), elementwiseBlock, 0, stream>>>(
+                        (const NnByte *)in.buffer->data(), in.layout,
+                        (NnByte *)out.buffer->data(), out.layout,
+                        (NnUint)view.offset, (NnUint)view.sizeX, batchSize);
+                    NN_CUDA_CHECK(cudaGetLastError());
+                }
+                return;
+            }
+            if (in.layout.logicalSize.floatType == F_Q80 && out.layout.logicalSize.floatType == F_32) {
+                // The PP activation dequantization (pp_cast_in), and any other
+                // Q80 -> F32 move. The view lives in the FP32 element space, so
+                // the offset and length are 32-aligned there and the kernel maps
+                // them to block indices on the Q80 side.
+                const NnTensorViewLayout view = resolveOpView(op, out.layout.logicalSize, out.layout.logicalSize.x);
+                validateQ80View("CAST Q80->F32", view);
+                const NnSize totalBlocks = (NnSize)in.layout.logicalSize.z * batchSize * (view.sizeX / Q80_BLOCK_SIZE);
+                if (totalBlocks != 0u) {
+                    q80DequantizeKernel<<<cudaBlocks(totalBlocks * 32u, elementwiseBlock), elementwiseBlock, 0, stream>>>(
                         (const NnByte *)in.buffer->data(), in.layout,
                         (NnByte *)out.buffer->data(), out.layout,
                         (NnUint)view.offset, (NnUint)view.sizeX, batchSize);

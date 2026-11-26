@@ -864,6 +864,161 @@ static void runPr4ElementwiseOpsTest(NnUint gpuIndex) {
     std::printf("CUDA PR4 elementwise/cast/aggregate tests: ok\n");
 }
 
+// F32 -> Q80 -> F32 round trip, which is exactly the PP activation path: the
+// sender quantizes the F_32 stage output, the receiver dequantizes it back into
+// F_32. Two views are covered, a whole row (offset 0, full width) and an
+// aligned slice, because pp_cast_in runs on a 32-element block boundary and the
+// Q80 -> F32 dispatch has to honour the view offset on both sides.
+static void runPpActivationCastRoundTripTest(NnUint gpuIndex) {
+    const NnUint nBatches = 3u;
+    const NnUint dim = 128u;      // 4 Q80 blocks
+    const NnUint sliceOffset = 32u;
+    const NnUint sliceLen = 64u;
+
+    NnPipeConfig pipes[4];
+    pipes[0] = {(char *)"x_f32", size2D(F_32, nBatches, dim)};
+    pipes[1] = {(char *)"x_q80", size2D(F_Q80, nBatches, dim)};
+    pipes[2] = {(char *)"x_slice_q80", size2D(F_Q80, nBatches, dim)};
+    pipes[3] = {(char *)"x_roundtrip", size2D(F_32, nBatches, dim)};
+
+    // Segment 0: full-row F32 -> Q80 -> F32. Segment 1: an aligned slice of the
+    // same source, cast into the middle of a Q80 row and back out.
+    NnCastOpCodeConfig fullCfg{};
+    NnCastOpCodeConfig sliceCfg{NnTensorView{sliceOffset, 0u, sliceLen, 0u, 1u}};
+
+    NnOpConfig ops[4];
+    std::memset(ops, 0, sizeof(ops));
+    ops[0].code = OP_CAST; ops[0].name = (char *)"pp_cast_out"; ops[0].index = 0u;
+    ops[0].input = pointerBatchConfig(SRC_PIPE, 0u); ops[0].output = pointerBatchConfig(SRC_PIPE, 1u);
+    ops[0].config = (NnByte *)&fullCfg; ops[0].configSize = sizeof(fullCfg);
+    ops[1].code = OP_CAST; ops[1].name = (char *)"pp_cast_in"; ops[1].index = 0u;
+    ops[1].input = pointerBatchConfig(SRC_PIPE, 1u); ops[1].output = pointerBatchConfig(SRC_PIPE, 3u);
+    ops[1].config = (NnByte *)&fullCfg; ops[1].configSize = sizeof(fullCfg);
+    ops[2].code = OP_CAST; ops[2].name = (char *)"pp_cast_out_slice"; ops[2].index = 1u;
+    ops[2].input = pointerBatchConfig(SRC_PIPE, 0u); ops[2].output = pointerBatchConfig(SRC_PIPE, 2u);
+    ops[2].config = (NnByte *)&sliceCfg; ops[2].configSize = sizeof(sliceCfg);
+    ops[3].code = OP_CAST; ops[3].name = (char *)"pp_cast_in_slice"; ops[3].index = 1u;
+    ops[3].input = pointerBatchConfig(SRC_PIPE, 2u); ops[3].output = pointerBatchConfig(SRC_PIPE, 0u);
+    ops[3].config = (NnByte *)&sliceCfg; ops[3].configSize = sizeof(sliceCfg);
+
+    NnSegmentConfig segments[2];
+    segments[0].nOps = 2u;
+    segments[0].ops = ops;
+    segments[0].nSyncs = 0u;
+    segments[0].syncs = nullptr;
+    segments[1].nOps = 2u;
+    segments[1].ops = &ops[2];
+    segments[1].nSyncs = 0u;
+    segments[1].syncs = nullptr;
+
+    NnNetConfig netConfig{};
+    netConfig.nBatches = nBatches;
+    netConfig.nNodes = 1u;
+    netConfig.nPipes = 4u;
+    netConfig.pipes = pipes;
+    netConfig.nPreSyncs = 0u;
+    netConfig.preSyncs = nullptr;
+
+    NnNodeConfig nodeConfig{};
+    nodeConfig.nodeIndex = 0u;
+    nodeConfig.nBuffers = 0u;
+    nodeConfig.buffers = nullptr;
+    nodeConfig.nSegments = 2u;
+    nodeConfig.segments = segments;
+
+    NnNetExecution execution(1u, &netConfig);
+    execution.setBatchSize(nBatches);
+    NnCudaDevice device(gpuIndex, &netConfig, &nodeConfig, &execution, nullptr);
+
+    // Source activation, deterministic and wide enough to exercise both the
+    // fp16 scale and the full int8 range of a block.
+    std::vector<float> source(pipes[0].size.length);
+    for (NnUint z = 0u; z < pipes[0].size.z; ++z)
+        for (NnUint y = 0u; y < nBatches; ++y)
+            for (NnUint x = 0u; x < dim; ++x) {
+                const float v = 0.37f * (float)(((int)((z * 131u + y * 71u + x * 19u) % 251u)) - 125)
+                    + 0.011f * (float)y;
+                source[f32Index(pipes[0].size, z, y, x)] = v;
+            }
+    std::memcpy(execution.pipes[0], source.data(), pipes[0].size.nBytes);
+    device.writePipe(0u, (const NnByte *)source.data(), 0u, pipes[0].size.nBytes);
+
+    // Whole-row round trip, compared against the CPU oracle.
+    {
+        std::unique_ptr<NnDeviceSegment> segment(device.createSegment(0u));
+        segment->forward(0u, 1u, 0u, nBatches);
+    }
+    std::vector<float> gotRoundTrip(pipes[3].size.length);
+    std::memcpy(gotRoundTrip.data(), execution.pipes[3], pipes[3].size.nBytes);
+
+    std::vector<NnBlockQ80> oracleQ80(pipes[1].size.length / Q80_BLOCK_SIZE);
+    std::vector<float> oracleRoundTrip(pipes[3].size.length);
+    for (NnUint y = 0u; y < nBatches; ++y) {
+        quantizeF32toQ80(
+            &source[f32Index(pipes[0].size, 0u, y, 0u)],
+            &oracleQ80[q80Index(pipes[1].size, 0u, y, 0u)],
+            dim, 1u, 0u);
+        dequantizeQ80toF32(
+            &oracleQ80[q80Index(pipes[1].size, 0u, y, 0u)],
+            &oracleRoundTrip[f32Index(pipes[3].size, 0u, y, 0u)],
+            dim, 1u, 0u);
+    }
+    expectF32Near("CUDA PP CAST F32->Q80->F32 full row", gotRoundTrip, oracleRoundTrip, 1.0e-6f);
+
+    // Q80 wire bytes are the block layout: a 2-byte fp16 scale plus 32 int8
+    // codes per 32 elements, so 34/32 of a byte per element against 4 for FP32.
+    // For the 3072-dim Llama 3.2 3B activation that is the 12288 -> 3264 B/tok
+    // the [pp-comm] line reports.
+    const NnSize q80RowBytes = getBytes(F_Q80, dim);
+    const NnSize f32RowBytes = getBytes(F_32, dim);
+    const NnSize expectedQ80RowBytes = (NnSize)(dim / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
+    if (q80RowBytes != expectedQ80RowBytes || q80RowBytes >= f32RowBytes) {
+        throw std::runtime_error("CUDA PP CAST Q80 wire size is not the expected block layout");
+    }
+
+    // Sliced round trip: the Q80 pipe holds the whole row quantized, so the
+    // slice has to land at block index sliceOffset / 32 and come back at the
+    // same element offset.
+    {
+        std::unique_ptr<NnDeviceSegment> segment(device.createSegment(1u));
+        segment->forward(0u, 1u, 0u, nBatches);
+    }
+    std::vector<float> gotSlice(pipes[0].size.length);
+    std::memcpy(gotSlice.data(), execution.pipes[0], pipes[0].size.nBytes);
+
+    std::vector<NnBlockQ80> oracleSliceQ80(pipes[2].size.length / Q80_BLOCK_SIZE, NnBlockQ80{});
+    std::vector<float> oracleSlice(pipes[0].size.length, 0.0f);
+    for (NnUint y = 0u; y < nBatches; ++y) {
+        quantizeF32toQ80(
+            &source[f32Index(pipes[0].size, 0u, y, sliceOffset)],
+            &oracleSliceQ80[q80Index(pipes[2].size, 0u, y, sliceOffset / Q80_BLOCK_SIZE)],
+            sliceLen, 1u, 0u);
+        dequantizeQ80toF32(
+            &oracleSliceQ80[q80Index(pipes[2].size, 0u, y, sliceOffset / Q80_BLOCK_SIZE)],
+            &oracleSlice[f32Index(pipes[0].size, 0u, y, sliceOffset)],
+            sliceLen, 1u, 0u);
+    }
+    // Only the sliced window is written back; everything outside it must be the
+    // original source, which proves the view offset did not spill.
+    for (NnUint y = 0u; y < nBatches; ++y) {
+        for (NnUint x = 0u; x < dim; ++x) {
+            const NnSize idx = f32Index(pipes[0].size, 0u, y, x);
+            const bool inSlice = (x >= sliceOffset && x < sliceOffset + sliceLen);
+            const float expected = inSlice ? oracleSlice[idx] : source[idx];
+            const float diff = std::fabs(gotSlice[idx] - expected);
+            if (!(diff <= 1.0e-6f)) {
+                char msg[256];
+                std::snprintf(msg, sizeof(msg),
+                    "CUDA PP CAST sliced round trip mismatch at y=%u x=%u: got %g expected %g",
+                    (unsigned)y, (unsigned)x, gotSlice[idx], expected);
+                throw std::runtime_error(msg);
+            }
+        }
+    }
+
+    std::printf("CUDA PP activation CAST F32->Q80->F32 tests: ok\n");
+}
+
 static void runPr5EmbeddingNormRopeShiftSoftmaxTest(NnUint gpuIndex) {
     const NnUint nBatches = 4u;
     const NnUint activeBatches = 3u;
@@ -2747,6 +2902,7 @@ int main(int argc, char **argv) {
         runCudaLaunchConfigTest(gpuIndex, device);
         runMemoryDataPathTest(gpuIndex);
         runPr4ElementwiseOpsTest(gpuIndex);
+        runPpActivationCastRoundTripTest(gpuIndex);
         runPr5EmbeddingNormRopeShiftSoftmaxTest(gpuIndex);
         runPr6F32MatmulTest(gpuIndex);
         runPr7Q80Q40MatmulTest(gpuIndex);

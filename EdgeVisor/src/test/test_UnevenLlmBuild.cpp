@@ -1,197 +1,309 @@
-#include "app.hpp" // (需要) 用于 AppCliArgs
-#include "llm.hpp" // (需要) 用于 LlmHeader, LlmNet, buildLlmNetUneven, releaseLlmNet, loadLlmHeader
+#include "app.hpp"     // AppCliArgs / LlmHeader / LlmBootstrapPacket
+#include "llm.hpp"     // LlmHeader, LlmNet, buildLlmNetUneven, releaseLlmNet
 #include "nn/nn-core.hpp"
-#include "nn/nn-config-builder.hpp" // (需要) 用于 NnNodeConfig
+#include "nn/nn-config-builder.hpp"
 #include <iostream>
 #include <vector>
-#include <string>
-#include <sstream>
-#include <numeric> // for std::accumulate
-#include <cmath>   // for std::round
 #include <cassert>
+#include <cstring>
 #include <stdexcept>
-#include <cstring>   // for std::strcmp
 
-// --- 声明 buildLlmNetUneven, 否则链接器找不到它 ---
-// (这些函数在 llm.cpp 和 nn-core.cpp 中实现)
-LlmNet buildLlmNetUneven(LlmHeader *h, NnUint nNodes, NnUint nBatches, const std::vector<float>& ratios);
-NnUnevenPartitionPlan createPartitionPlan(
-    NnUint nNodes, const std::vector<float>& ratios,
-    NnUint globalNHeads, NnUint globalNKvHeads,
-    NnUint globalVocabSize, NnUint globalFfnDim
-);
-void releasePartitionPlan(NnUnevenPartitionPlan* plan);
-// (我们不需要声明 Slicers, 它们是内部实现细节)
+// ---------------------------------------------------------------------------
+// PP activation wire graph (--pp-float-type f32|q80)
+//
+// buildLlmNetUneven is the single place the PP handoff graph is defined, so this
+// pins the properties the Q80 wire format has to hold without needing a model
+// checkpoint on disk:
+//
+//   1. X stays F_32. In-stage activations, the shadow/takeover scratch, the
+//      Algo2 shifted start and the rollback path all read and write X at F_32.
+//   2. X_PP exists exactly once at F_Q80 and is the pipe pp_send / pp_recv name.
+//   3. A receiver dequantizes X_PP back into X (pp_cast_in) and only then does
+//      the intra-stage TP broadcast, which therefore stays at FP32.
+//   4. The default (f32) allocates no X_PP at all and keeps using X, so the
+//      pre-Q80 graph is reproduced byte for byte.
+// ---------------------------------------------------------------------------
 
-/**
- * @brief (辅助函数) 从 app.cpp 复制而来, 用于解析 --ratios 字符串
- */
-static std::vector<float> parseRatios(const char *ratiosStr, NnUint nNodes) {
-    if (ratiosStr == nullptr) {
-        throw std::invalid_argument("Ratios 字符串不能为空");
-    }
-    std::vector<float> ratios;
-    std::string s(ratiosStr);
-    std::stringstream ss(s);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        try {
-            ratios.push_back(std::stof(item));
-        } catch (const std::exception& e) {
-            throw std::invalid_argument(std::string("无效的比例值: ") + item);
+static const NnOpConfig *findOpByName(const NnNodeConfig *node, const char *name) {
+    if (node == nullptr) return nullptr;
+    for (NnUint s = 0u; s < node->nSegments; ++s) {
+        const NnSegmentConfig &seg = node->segments[s];
+        for (NnUint i = 0u; i < seg.nOps; ++i) {
+            if (seg.ops[i].name != nullptr && std::strcmp(seg.ops[i].name, name) == 0) return &seg.ops[i];
         }
     }
-    if (ratios.size() != nNodes) {
-        throw std::invalid_argument(
-            std::string("Ratios 数量 (") + std::to_string(ratios.size()) + 
-            std::string(") 必须等于节点总数 (nNodes = ") + std::to_string(nNodes) + ")"
-        );
-    }
-    return ratios;
-}
-
-/**
- * @brief (辅助函数) 从 test_UnevenSlice.cpp 复制而来, 用于计算预期长度
- */
-static NnUint calculateDimSplit(NnUint totalDim, const std::vector<float>& ratios, NnUint nodeIndex) {
-    const NnUint nNodes = ratios.size();
-    const float totalRatio = std::accumulate(ratios.begin(), ratios.end(), 0.0f);
-    if (totalRatio <= 0.0f) throw std::invalid_argument("Total ratio must be > 0");
-    
-    float startRatio = 0.0f;
-    for (NnUint i = 0; i < nodeIndex; ++i) startRatio += ratios[i];
-    NnUint targetStart = static_cast<NnUint>(std::round(totalDim * (startRatio / totalRatio)));
-
-    NnUint targetEnd;
-    if (nodeIndex == nNodes - 1) {
-        targetEnd = totalDim;
-    } else {
-        float endRatio = startRatio + ratios[nodeIndex];
-        targetEnd = static_cast<NnUint>(std::round(totalDim * (endRatio / totalRatio)));
-    }
-    return targetEnd - targetStart;
-}
-
-/**
- * @brief (辅助函数) 从 test_UnevenBuilder.cpp 复制而来
- */
-static const NnBufferConfig* findBufferConfig(const NnNodeConfig* nodeConfig, const char* name) {
-    if (nodeConfig == nullptr) return nullptr;
-    for (NnUint i = 0; i < nodeConfig->nBuffers; ++i) {
-        if (std::strcmp(nodeConfig->buffers[i].name, name) == 0) {
-            return &nodeConfig->buffers[i];
-        }
-    }
-    std::cerr << "错误: 无法在节点 " << nodeConfig->nodeIndex << " 中找到缓冲区 '" << name << "'" << std::endl;
     return nullptr;
 }
 
-// (辅助函数) 获取 FFN dim, 从 llm.cpp 复制
-static NnUint getFfnDim(LlmHeader* h) {
-    if (h->archType == QWEN3_MOE) {
-        return h->moeHiddenDim;
+static const NnSegmentConfig *findSegmentByName(const NnNodeConfig *node, const char *name) {
+    if (node == nullptr) return nullptr;
+    for (NnUint s = 0u; s < node->nSegments; ++s) {
+        const NnSegmentConfig &seg = node->segments[s];
+        for (NnUint i = 0u; i < seg.nOps; ++i) {
+            if (seg.ops[i].name != nullptr && std::strcmp(seg.ops[i].name, name) == 0) return &seg;
+        }
+        // pp_recv is a sync-only segment with no op to match on; it is reached
+        // through findPpSyncPipeIndex instead.
     }
-    return h->hiddenDim;
+    return nullptr;
 }
 
+static NnUint findPipeIndexByName(const NnNetConfig *netConfig, const char *name) {
+    if (netConfig == nullptr) return (NnUint)-1;
+    for (NnUint i = 0u; i < netConfig->nPipes; ++i) {
+        if (netConfig->pipes[i].name != nullptr && std::strcmp(netConfig->pipes[i].name, name) == 0) return i;
+    }
+    return (NnUint)-1;
+}
 
-// --- 主测试函数 ---
-int main(int argc, char **argv) {
-    std::cout << "--- 开始 [buildLlmNetUneven] 真实模型集成测试 ---" << std::endl;
-    
-    AppCliArgs args;
-    LlmNet net = {};
-    
+static NnUint countNamedPipe(const NnNetConfig *netConfig, const char *name) {
+    NnUint count = 0u;
+    if (netConfig == nullptr) return 0u;
+    for (NnUint i = 0u; i < netConfig->nPipes; ++i) {
+        if (netConfig->pipes[i].name != nullptr && std::strcmp(netConfig->pipes[i].name, name) == 0) count += 1u;
+    }
+    return count;
+}
+
+// Pipe a PP sync names. (NnUint)-1 when the node has no such sync.
+static NnUint findPpSyncPipeIndex(const NnNodeConfig *node, NnSyncType type) {
+    if (node == nullptr) return (NnUint)-1;
+    for (NnUint s = 0u; s < node->nSegments; ++s) {
+        const NnSegmentConfig &seg = node->segments[s];
+        for (NnUint i = 0u; i < seg.nSyncs; ++i) {
+            if (seg.syncs[i].syncType == type) return seg.syncs[i].pipeIndex;
+        }
+    }
+    return (NnUint)-1;
+}
+
+// Four stages of two layers each over four nodes: a first stage (no recv), two
+// middle stages (recv + cast_in + send) and a last stage (recv only). That is
+// every PP hop shape the builder can produce.
+static LlmHeader makePpTestHeader(NnFloatType ppFloatType) {
+    LlmHeader h;
+    std::memset(&h, 0, sizeof(h));
+    h.archType = LLAMA;
+    h.hiddenAct = HIDDEN_ACT_SILU;
+    h.ropeType = ROPE_LLAMA;
+    h.ropeTheta = 10000.0f;
+    h.ropeScalingFactor = 1.0f;
+    h.normEpsilon = 1e-5f;
+    // Q80 weights and a Q80 TP sync type on purpose: the activation wire
+    // format must not follow either of them.
+    h.weightType = F_Q80;
+    h.syncType = F_Q80;
+    h.kvFloatType = F_32;
+    h.shadowKvType = F_32;
+    h.ppFloatType = ppFloatType;
+    h.dim = 256u;
+    h.hiddenDim = 512u;
+    h.nLayers = 8u;
+    h.nHeads = 8u;
+    h.headDim = 32u;
+    h.nKvHeads = 8u;
+    h.vocabSize = 1024u;
+    h.seqLen = 64u;
+    h.origSeqLen = 64u;
+    h.qDim = h.headDim * h.nHeads;
+    h.kvDim = h.headDim * h.nKvHeads;
+    return h;
+}
+
+static void checkPpActivationGraph(NnFloatType ppFloatType) {
+    LlmHeader header = makePpTestHeader(ppFloatType);
+    const NnUint nNodes = 4u;
+    const NnUint nBatches = 1u;
+
+    std::vector<NnStageDef> stageDefs;
+    for (NnUint s = 0u; s < nNodes; ++s) {
+        NnStageDef def;
+        def.nLayers = 2u;
+        def.tpRatios.push_back(1.0f);
+        def.layersExplicit = true;
+        stageDefs.push_back(def);
+    }
+    NnUnevenPartitionPlan plan = createPartitionPlan(
+        stageDefs, header.nHeads, header.nKvHeads, header.vocabSize, header.hiddenDim, header.dim);
+    LlmNet net = buildLlmNetUneven(&header, nNodes, nBatches, &plan);
+
+    const bool q80 = (ppFloatType == F_Q80);
+    const NnUint xPipe = findPipeIndexByName(&net.netConfig, "X");
+    const NnUint ppPipe = findPipeIndexByName(&net.netConfig, "X_PP");
+
+    // 1. X is always FP32, whatever the wire format is.
+    assert(xPipe != (NnUint)-1);
+    assert(net.netConfig.pipes[xPipe].size.floatType == F_32);
+    assert(net.xPipeIndex == xPipe);
+
+    // 2. X_PP exists exactly once for Q80 and not at all for F_32, and the net
+    //    reports the pipe the handoff really uses.
+    if (q80) {
+        assert(ppPipe != (NnUint)-1);
+        assert(countNamedPipe(&net.netConfig, "X_PP") == 1u);
+        assert(net.netConfig.pipes[ppPipe].size.floatType == F_Q80);
+        assert(net.ppWirePipeIndex == ppPipe);
+        // Wire bytes are the Q80 block layout, not a plain quarter: each 32
+        // element block carries a 2-byte fp16 scale plus 32 int8 codes, so a
+        // 3072-dim activation is 96 * 34 = 3264 bytes instead of 12288.
+        assert((header.dim % Q80_BLOCK_SIZE) == 0u);
+        const NnSize expectedWireBytes = (NnSize)(header.dim / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
+        assert(net.netConfig.pipes[ppPipe].size.nBytes == expectedWireBytes);
+        assert(net.netConfig.pipes[ppPipe].size.nBytes < net.netConfig.pipes[xPipe].size.nBytes);
+    } else {
+        assert(ppPipe == (NnUint)-1);
+        assert(countNamedPipe(&net.netConfig, "X_PP") == 0u);
+        assert(net.ppWirePipeIndex == net.xPipeIndex);
+    }
+    const NnUint wirePipe = q80 ? ppPipe : xPipe;
+
+    for (NnUint nodeIndex = 0u; nodeIndex < nNodes; ++nodeIndex) {
+        const NnNodeConfig *node = &net.nodeConfigs[nodeIndex];
+        const bool isFirst = (nodeIndex == 0u);
+        const bool isLast = (nodeIndex == nNodes - 1u);
+
+        // 3. Sender: pp_cast_out writes the wire pipe and the send names it.
+        if (!isLast) {
+            const NnOpConfig *castOut = findOpByName(node, "pp_cast_out");
+            assert(castOut != nullptr);
+            assert(castOut->code == OP_CAST);
+            assert(castOut->output.type == PNTR_BATCH);
+            assert(castOut->output.source == SRC_PIPE);
+            assert(castOut->output.pointerIndex == wirePipe);
+            assert(findPpSyncPipeIndex(node, SYNC_PP_SEND) == wirePipe);
+            // The right-boundary snapshot the failover replay keeps must stay
+            // F_32: the quantization is the cast's job, not the cache's.
+            const NnOpConfig *stageCache = findOpByName(node, "pp_stage_cache");
+            assert(stageCache != nullptr);
+            assert(stageCache->output.source == SRC_BUFFER);
+            const NnUint cacheIndex = stageCache->output.pointerIndex;
+            assert(node->buffers[cacheIndex].size.floatType == F_32);
+        } else {
+            assert(findPpSyncPipeIndex(node, SYNC_PP_SEND) == (NnUint)-1);
+        }
+
+        // 4. Receiver: pp_recv reads the wire pipe; at Q80 a second segment
+        //    dequantizes X_PP into X and only then broadcasts inside the stage.
+        if (!isFirst) {
+            assert(findPpSyncPipeIndex(node, SYNC_PP_RECV) == wirePipe);
+
+            const NnOpConfig *castIn = findOpByName(node, "pp_cast_in");
+            if (q80) {
+                assert(castIn != nullptr);
+                assert(castIn->code == OP_CAST);
+                assert(castIn->input.source == SRC_PIPE);
+                assert(castIn->input.pointerIndex == ppPipe);
+                assert(castIn->output.source == SRC_PIPE);
+                assert(castIn->output.pointerIndex == xPipe);
+                // pp_cast_in is followed by an F_32 broadcast, not a Q80 one:
+                // the TP sync precision never changes.
+                const NnSegmentConfig *castInSeg = findSegmentByName(node, "pp_cast_in");
+                assert(castInSeg != nullptr && castInSeg->nSyncs == 1u);
+                assert(castInSeg->syncs[0].syncType == SYNC_WITH_ROOT);
+                assert(castInSeg->syncs[0].pipeIndex == xPipe);
+                // And the F_32 receive no longer broadcasts on its own, or the
+                // stage would publish the still-quantized buffer.
+                const NnUint recvPipe = findPpSyncPipeIndex(node, SYNC_PP_RECV);
+                assert(recvPipe != xPipe);
+            } else {
+                assert(castIn == nullptr);
+            }
+        } else {
+            assert(findPpSyncPipeIndex(node, SYNC_PP_RECV) == (NnUint)-1);
+            assert(findOpByName(node, "pp_cast_in") == nullptr);
+        }
+
+        // 5. Nothing else moved: the stage's first attention still reads X at
+        //    F_32, which is the invariant shadow / takeover / rollback rely on.
+        if (!isFirst) {
+            const NnOpConfig *blockCast = findOpByName(node, "block_cast_x_pp");
+            assert(blockCast != nullptr);
+            assert(blockCast->input.pointerIndex == xPipe);
+            assert(blockCast->output.source == SRC_BUFFER);
+        }
+    }
+
+    releaseLlmNet(&net);
+    releasePartitionPlan(&plan);
+    std::cout << "  [通过] pp_float_type=" << floatTypeToString(ppFloatType)
+              << " PP activation graph (X=F_32, wire="
+              << (q80 ? "X_PP F_Q80" : "X F_32") << ")" << std::endl;
+}
+
+// The 32-alignment guard. The main graph test above deliberately uses F_Q80
+// weights, which already constrain dim to 32, so these two checks use FP32
+// weights: then the *only* thing that can require 32-alignment is the PP wire,
+// which is exactly the guard under test.
+static LlmHeader makeAlignedPpTestHeader(NnFloatType ppFloatType, NnUint dim) {
+    LlmHeader h = makePpTestHeader(ppFloatType);
+    h.weightType = F_32;
+    h.syncType = F_32;
+    h.dim = dim;
+    h.hiddenDim = dim * 2u;
+    h.vocabSize = 32u;
+    h.seqLen = 32u;
+    h.origSeqLen = 32u;
+    return h;
+}
+
+static std::vector<NnStageDef> makeTwoStageDefs() {
+    std::vector<NnStageDef> stageDefs;
+    for (NnUint s = 0u; s < 2u; ++s) {
+        NnStageDef def;
+        def.nLayers = 4u;
+        def.tpRatios.push_back(1.0f);
+        def.layersExplicit = true;
+        stageDefs.push_back(def);
+    }
+    return stageDefs;
+}
+
+static void checkPpActivationAlignedDimBuilds() {
+    LlmHeader header = makeAlignedPpTestHeader(F_Q80, 288u); // 9 * 32
+    std::vector<NnStageDef> stageDefs = makeTwoStageDefs();
+    NnUnevenPartitionPlan plan = createPartitionPlan(
+        stageDefs, header.nHeads, header.nKvHeads, header.vocabSize, header.hiddenDim, header.dim);
+    LlmNet net = buildLlmNetUneven(&header, 2u, 1u, &plan);
+    assert(findPipeIndexByName(&net.netConfig, "X_PP") != (NnUint)-1);
+    releaseLlmNet(&net);
+    releasePartitionPlan(&plan);
+    std::cout << "  [通过] pp_float_type=q80 32-aligned dim builds an X_PP pipe" << std::endl;
+}
+
+// A dim Q80 cannot block must be rejected rather than build a pipe whose byte
+// layout no kernel agrees on.
+static void checkPpActivationRejectsMisalignedDim() {
+    LlmHeader header = makeAlignedPpTestHeader(F_Q80, 250u); // not a multiple of 32
+    std::vector<NnStageDef> stageDefs = makeTwoStageDefs();
+    NnUnevenPartitionPlan plan = createPartitionPlan(
+        stageDefs, header.nHeads, header.nKvHeads, header.vocabSize, header.hiddenDim, header.dim);
+
+    bool rejected = false;
+    std::string message;
     try {
-        // 1. --- 解析命令行参数 ---
-        // (使用您在 app.cpp 中已有的解析器)
-        args = AppCliArgs::parse(argc, argv, false);
-        std::cout <<args.ratiosStr << std::endl;
-        if (args.help) {
-            std::cout << "用法: ./uneven-build-live-test --model <路径> --ratios <比例>" << std::endl;
-            return 0;
-        }
-        if (args.modelPath == nullptr) {
-            throw std::runtime_error("必须提供 --model");
-        }
-        if (args.ratiosStr == nullptr) {
-            throw std::runtime_error("必须提供 --ratios (例如 \"1,1\" 或 \"1.0,3.0\")");
-        }
-        NnUint nNodes = 3; // (nWorkers 默认为 0)
+        LlmNet net = buildLlmNetUneven(&header, 2u, 1u, &plan);
+        releaseLlmNet(&net);
+    } catch (const std::exception &e) {
+        rejected = true;
+        message = e.what();
+    }
+    releasePartitionPlan(&plan);
+    assert(rejected);
+    assert(message.find("32-aligned") != std::string::npos);
+    std::cout << "  [通过] pp_float_type=q80 rejects a non-32-aligned dim (" << message << ")" << std::endl;
+}
 
-        // 2. --- 加载真实模型头文件 ---
-        std::cout << "加载模型头文件: " << args.modelPath << std::endl;
-        LlmHeader header = loadLlmHeader(args.modelPath, args.maxSeqLen, args.syncType);
-        
-        // (我们需要手动设置 qDim/kvDim, 因为 loadLlmHeader 可能不会设置它们)
-        header.qDim = header.nHeads * header.headDim;
-        header.kvDim = header.nKvHeads * header.headDim;
-        NnUint ffDim = getFfnDim(&header);
-
-        // 3. --- 解析比例 ---
-        std::vector<float> ratios = parseRatios(args.ratiosStr, nNodes);
-        
-        // 4. --- 执行: 调用 buildLlmNetUneven ---
-        std::cout << "使用 " << nNodes << " 个节点和比例 " << args.ratiosStr << " 调用 buildLlmNetUneven..." << std::endl;
-        net = buildLlmNetUneven(&header, nNodes, args.nBatches, ratios);
-        std::cout << "  [通过] buildLlmNetUneven 成功返回" << std::endl;
-
-        // 5. --- 验证 (Assertions) ---
-        assert(net.netConfig.nNodes == nNodes);
-        assert(net.nodeConfigs != nullptr);
-
-        for (NnUint i = 0; i < nNodes; ++i) {
-            const NnNodeConfig* node = &net.nodeConfigs[i];
-            assert(node != nullptr && node->nodeIndex == i);
-
-            std::cout << "\n验证节点 " << i << " (比例: " << ratios[i] << ")..." << std::endl;
-
-            // --- (已修复) 计算此节点的预期 (Expected) 维度 ---
-            // **使用与 Builder 相同的逻辑**
-            
-            // 1. 切分 "头" 的数量
-            NnUint expected_Heads = calculateDimSplit(header.nHeads, ratios, i);
-            NnUint expected_KvHeads = calculateDimSplit(header.nKvHeads, ratios, i);
-            
-            // 2. 将 "头" 转换为 "维度"
-            NnUint expected_qLen = expected_Heads * header.headDim;
-            NnUint expected_kLen = expected_KvHeads * header.headDim;
-
-            // 3. 切分 FFN 和 Vocab (它们不依赖 "头")
-            NnUint expected_ffnLen = calculateDimSplit(ffDim, ratios, i);
-            NnUint expected_vocabLen = calculateDimSplit(header.vocabSize, ratios, i);
-
-            std::cout << "  预期: qLen=" << expected_qLen << " kLen=" << expected_kLen 
-                      << " ffnLen=" << expected_ffnLen << " vocabLen=" << expected_vocabLen << std::endl;
-
-            // --- 查找此节点的实际 (Actual) 缓冲区 ---
-            const NnBufferConfig* actual_qBuf = findBufferConfig(node, "q");
-            const NnBufferConfig* actual_kBuf = findBufferConfig(node, "k_temp");
-            const NnBufferConfig* actual_dBuf = findBufferConfig(node, "d"); // "d" 缓冲区用于 FFN
-            const NnBufferConfig* actual_lgBuf = findBufferConfig(node, "lg"); // "lg" 缓冲区用于 logits
-
-            // --- 断言大小匹配 ---
-            assert(actual_qBuf != nullptr && actual_qBuf->size.x == expected_qLen);
-            assert(actual_kBuf != nullptr && actual_kBuf->size.x == expected_kLen);
-            assert(actual_dBuf != nullptr && actual_dBuf->size.x == expected_ffnLen);
-            assert(actual_lgBuf != nullptr && actual_lgBuf->size.x == expected_vocabLen);
-
-            std::cout << "  [通过] 节点 " << i << " 缓冲区大小验证" << std::endl;
-        }
-
-    } catch (const std::exception& e) {
+int main() {
+    std::cout << "--- [buildLlmNetUneven] PP activation wire graph test ---" << std::endl;
+    try {
+        checkPpActivationGraph(F_32);
+        checkPpActivationGraph(F_Q80);
+        checkPpActivationAlignedDimBuilds();
+        checkPpActivationRejectsMisalignedDim();
+    } catch (const std::exception &e) {
         std::cerr << "测试失败: " << e.what() << std::endl;
-        if (net.nodeConfigs) {
-            releaseLlmNet(&net); // 即使失败也要尝试清理
-        }
         return 1;
     }
-    
-    // 6. --- 清理 ---
-    std::cout << "\n清理 LlmNet..." << std::endl;
-    releaseLlmNet(&net);
-    std::cout << "  [通过] LlmNet 清理" << std::endl;
-    
-    std::cout << "\n--- 所有 [buildLlmNetUneven] 真实模型测试通过 ---" << std::endl;
+    std::cout << "\n--- 所有 [pp-float-type] 图构建测试通过 ---" << std::endl;
     return 0;
 }

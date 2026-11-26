@@ -81,6 +81,11 @@ typedef struct {
     // which reproduces the pre-mixed-precision graph byte for byte.
     NnFloatType kvFloatType;
     NnFloatType shadowKvType;
+    // Precision of the PP activation put on the wire between stages. Only the
+    // X payload crossing a stage boundary changes; every in-stage activation,
+    // the KV caches, the logits and the TP sync buffers keep their own types.
+    // F_32 (the default) reproduces the pre-Q80 graph byte for byte.
+    NnFloatType ppFloatType;
 } LlmHeader;
 
 enum RuntimeLayerRole : NnByte {
@@ -129,6 +134,11 @@ typedef struct {
     NnUint logitsPipeIndex;
     NnUint zqPipeIndex;
     NnUint planPipeIndex;
+    // Pipe the PP activation travels in. Identical to xPipeIndex when the
+    // activation stays F_32 (zero extra memory, zero extra ops); a dedicated
+    // Q80 pipe when h->ppFloatType is F_Q80. Only the stage-boundary send /
+    // receive touches it -- in-stage activations keep using xPipeIndex at F_32.
+    NnUint ppWirePipeIndex;
     // Optional: side-effect KV-cache aggregation (post-attention).
     // When enabled, each node all-gathers per-node KV cache slices into these pipes.
     // These pipes are not used by any compute ops.
@@ -194,6 +204,12 @@ LlmHeader loadLlmHeader(const char* path, const unsigned int maxSeqLen, NnFloatT
 // alias set: a primary cache promotes *to* Q4/F32, a shadow cache demotes to
 // Q2. Throws std::runtime_error on an unknown or inapplicable value.
 NnFloatType parseKvFloatTypeValue(const char *text, bool shadow);
+
+// --pp-float-type / EDGEVISOR_PP_FLOAT_TYPE value parsing. Only the PP
+// activation wire format is selectable here: "f32" keeps today's FP32 handoff
+// and "q80" quantizes the activation crossing a stage boundary. Throws
+// std::runtime_error on anything else.
+NnFloatType parsePpFloatTypeValue(const char *text);
 
 // Sizes one K/V cache pair for `kvType` over `kvSlotCount` request slots.
 // F_32 keeps the plain (seqLen * slots, width) element layout; the KIVI types

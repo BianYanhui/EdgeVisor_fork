@@ -1,0 +1,54 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types : enable
+
+#define Q80_BLOCK_SIZE 32
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint N_BATCHES = 32;
+layout(constant_id = 1) const uint N_Z = 1;
+
+// Input is Q80 (block units), output is FP32 (element units). The two offsets
+// therefore count different things: inputOffset/inputSizeX are block indices,
+// outputOffset/outputSizeX are float indices. That matches what the host
+// resolves, because resolveBufferBatchOffset divides by the pointer's own block
+// size while resolveBufferBatchWidth reports its width in that same unit.
+struct BatchInfo {
+    uint inputOffset;  // number of Q80 blocks
+    uint inputSizeX;   // number of Q80 blocks
+    uint outputOffset; // number of float elements
+    uint outputSizeX;  // number of float elements
+};
+
+struct BlockQ80 {
+    float16_t d;
+    int8_t qs[Q80_BLOCK_SIZE];
+};
+
+layout(binding = 0) readonly buffer inputBuffer { BlockQ80 x[]; };
+layout(binding = 1) writeonly buffer outputBuffer { float y[]; };
+layout(binding = 2) readonly uniform batchInfosBuffer { BatchInfo infos[N_Z * N_BATCHES]; };
+
+void main() {
+    const uint batchIndex = gl_WorkGroupID.y;
+    const uint zIndex = gl_WorkGroupID.z;
+    const uint b = zIndex * N_BATCHES + batchIndex;
+
+    // One workgroup per Q80 block, so `d` is the block index on the input side.
+    const uint d = gl_WorkGroupID.x;
+
+    const BatchInfo info = infos[b];
+    const uint xiOffset = info.inputOffset + d;
+    const uint yiOffset = info.outputOffset + d * Q80_BLOCK_SIZE;
+
+    const BlockQ80 block = x[xiOffset];
+    const float scale = float(block.d);
+
+    [[unroll]] for (uint j = 0; j < Q80_BLOCK_SIZE; ++j) {
+        y[yiOffset + j] = float(block.qs[j]) * scale;
+    }
+}

@@ -174,6 +174,20 @@ static bool kvOpTimingEnvEnabled() {
     return parseEnvBoolOr("EDGEVISOR_KV_OP_TIMING", false);
 }
 
+// PP activation op timing is its own opt-in switch, EDGEVISOR_PP_OP_TIMING=1.
+// A run that already asked for exact KV timing gets the PP counters for free,
+// so a single flag still explains a whole boundary hop.
+static bool ppOpTimingEnvEnabled() {
+    return parseEnvBoolOr("EDGEVISOR_PP_OP_TIMING", false) || kvOpTimingEnvEnabled();
+}
+
+// True for the two ops the PP timing mode brackets: the sender's quantization
+// (pp_cast_out) and the receiver's dequantization (pp_cast_in).
+static bool isPpCastTimedOp(const NnOpConfig *op) {
+    if (op == nullptr || op->code != OP_CAST) return false;
+    return nameHas(op->name, "pp_cast_out") || nameHas(op->name, "pp_cast_in");
+}
+
 // True when this op is one of the KV cache ops the timing mode reports: an
 // OP_SHIFT that writes K/V (role set, or a block_shift_k/v by name) or an
 // attention op, which is where the KV dequantization happens.
@@ -713,6 +727,9 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     // context.kvOpTiming pointer it publishes), so an ordinary run costs one
     // getenv in the constructor and nothing per token.
     , kvOpTimingEnabled_(kvOpTimingEnvEnabled())
+    , ppOpTimingEnabled_(ppOpTimingEnvEnabled())
+    , ppWireFloatType_(F_32)
+    , hasPpHop_(false)
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
         throw std::invalid_argument("Shadow KV requires one executor thread");
@@ -762,6 +779,26 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             (activeLayer >= 0) ? activeLayer :
             ((redundantLayer >= 0) ? redundantLayer : shadowKvLayer);
         segmentHasExecOps[s] = (nodeConfig->segments[s].nOps > 0) ? 1u : 0u;
+    }
+
+    // Wire activation precision of this node's PP graph. Taken from the pipe a
+    // SYNC_PP_SEND / SYNC_PP_RECV step names, which is X for an FP32 handoff and
+    // X_PP for Q80. A node with no PP hop never has one, so it stays F_32.
+    ppWireFloatType_ = F_32;
+    hasPpHop_ = false;
+    for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+        const NnSegmentConfig &seg = nodeConfig->segments[s];
+        if (seg.syncs == nullptr) continue;
+        for (NnUint i = 0; i < seg.nSyncs; ++i) {
+            const NnSyncType type = seg.syncs[i].syncType;
+            if (type != SYNC_PP_SEND && type != SYNC_PP_RECV) continue;
+            hasPpHop_ = true;
+            const NnUint pipeIndex = seg.syncs[i].pipeIndex;
+            if (netConfig != nullptr && pipeIndex < netConfig->nPipes) {
+                ppWireFloatType_ = netConfig->pipes[pipeIndex].size.floatType;
+            }
+            break;
+        }
     }
 
     segmentEnabled.reset(new std::atomic_uint8_t[nodeConfig->nSegments]);
@@ -868,6 +905,10 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     // signal every measurement path checks for, so this single assignment is
     // what keeps a normal run free of clock reads and device syncs.
     context.kvOpTiming = kvOpTimingEnabled_ ? &kvOpTiming_ : nullptr;
+    // PP activation timing is published separately even though it books into the
+    // same struct: a run that only wants [pp-perf] must not also switch the KV
+    // counters (and the backend's per-op self-timing) on.
+    context.ppOpTiming = ppOpTimingEnabled_ ? &kvOpTiming_ : nullptr;
     // A backend that times KV ops itself needs the same block, and only gets
     // one when timing is on.
     if (kvOpTimingEnabled_) {
@@ -1023,6 +1064,9 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
         // and even then only KV work is measured. A normal run takes exactly
         // the old path: no clock sample and no device sync.
         NnKvOpTiming *kvTiming = (context != nullptr) ? context->kvOpTiming : nullptr;
+        // PP activation timing ([pp-perf]). Same shape, separate switch, and the
+        // same segment device used for the sync bracket.
+        NnKvOpTiming *ppTiming = (context != nullptr) ? context->ppOpTiming : nullptr;
         NnDevice *timingDevice = (step->segment != nullptr) ? step->segment->getDevice() : nullptr;
         if (timingDevice == nullptr && context != nullptr) timingDevice = context->residencyDevice;
         // A backend that runs a whole segment inside one forward() call (CUDA)
@@ -1060,6 +1104,17 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
             } else {
                 step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
             }
+        } else if (ppTiming != nullptr && isThread0 && !backendTimesOps && isPpCastTimedOp(step->opConfig)) {
+            // The PP wire cast is not a KV op, so it has its own bracket. It is
+            // only ever one op wide: quantize on the sender, dequantize on the
+            // receiver, once per token per boundary.
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long startUs = kvTimingNowUs();
+            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
+            if (nameHas(step->opConfig->name, "pp_cast_out")) ppTiming->notePpQuant(elapsedUs);
+            else ppTiming->notePpDequant(elapsedUs);
         } else {
             step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
         }
@@ -1733,6 +1788,17 @@ void NnExecutor::logKvPerf() const {
     std::fflush(stdout);
 }
 
+void NnExecutor::logPpPerf() const {
+    if (!ppOpTimingEnabled_) return;
+    std::printf("[pp-perf] node=%u quant_count=%llu quant_us=%llu dequant_count=%llu dequant_us=%llu\n",
+        (unsigned)nodeIndex(),
+        kvOpTiming_.ppQuantCount.load(std::memory_order_relaxed),
+        kvOpTiming_.ppQuantUs.load(std::memory_order_relaxed),
+        kvOpTiming_.ppDequantCount.load(std::memory_order_relaxed),
+        kvOpTiming_.ppDequantUs.load(std::memory_order_relaxed));
+    std::fflush(stdout);
+}
+
 void NnExecutor::refreshPointers() {
     if (context.isAlive.load()) {
         throw std::runtime_error("Cannot refresh pointers while executor is running");
@@ -1952,18 +2018,30 @@ bool NnExecutor::isSegmentEnabled(NnUint segmentIndex) const {
 void NnExecutor::setPpSyncEnabled(bool enabled) {
     if (segmentEnabled == nullptr || nodeConfig == nullptr) return;
     NnUint matched = 0u;
+    NnUint castInMatched = 0u;
     for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
         if (s >= segmentSyncProfileKinds.size()) continue;
         const NnByte kind = segmentSyncProfileKinds[s];
         if (kind == SEG_SYNC_PP_SEND || kind == SEG_SYNC_PP_RECV) {
             segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
             matched += 1u;
+            continue;
+        }
+        // The Q80 receiver's dequantize segment is a separate segment that has
+        // to follow the receive it belongs to: bypassing the hop means its
+        // pp_cast_in must go quiet too, otherwise it would read a stale
+        // X_PP (or an uninitialized one) with the sync disabled. The plain
+        // F_32 graph has no such segment, so its behaviour is unchanged.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_in")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            castInMatched += 1u;
         }
     }
-    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u\n",
+    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u ppCastInSegs=%u\n",
         (unsigned)(nodeConfig ? nodeConfig->nodeIndex : 0u),
         enabled ? 1u : 0u,
-        (unsigned)matched);
+        (unsigned)matched,
+        (unsigned)castInMatched);
     std::fflush(stdout);
 }
 

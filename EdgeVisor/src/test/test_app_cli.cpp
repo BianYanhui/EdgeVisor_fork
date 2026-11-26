@@ -776,5 +776,78 @@ int main() {
         unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
     }
 
+    // PP activation precision CLI. Only f32/q80 are activation wire formats;
+    // the KV aliases (q4/q2) and the container types (q40/f16) must be rejected
+    // instead of silently falling back, because the graph's X_PP pipe and the
+    // pp_cast_in segment only exist for Q80.
+    {
+        char program[] = "edgevisor", action[] = "inference", ppFlag[] = "--pp-float-type";
+        char *defaults[] = {program, action};
+        AppCliArgs args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32);
+        assert(!args.ppFloatTypeExplicit);
+
+        for (const char *text : {"f32", "fp32"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_32 && args.ppFloatTypeExplicit);
+        }
+        for (const char *text : {"q80", "q8"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+        }
+        // A PP precision does not leak into the KV or TP fields.
+        {
+            char value[] = "q80";
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.kvFloatType == F_32 && args.shadowKvType == F_32);
+            assert(!args.kvFloatTypeExplicit && !args.shadowKvTypeExplicit);
+        }
+        for (const char *text : {"q4", "q4_kv", "q2", "q2_kv", "q40", "f16", "", "Q80", "q80junk"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            bool rejected = false;
+            try { (void)parseArgs(4, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+        // A missing value is a usage error, not an implicit f32.
+        {
+            char *argv[] = {program, action, ppFlag};
+            bool rejected = false;
+            try { (void)parseArgs(3, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+
+        // The environment form behaves the same way, and an unset or empty
+        // environment leaves F_32 in place.
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "q80", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+        // An explicit flag wins over the environment.
+        {
+            char value[] = "f32";
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_32 && args.ppFloatTypeExplicit);
+        }
+        for (const char *text : {"q4", "q2", "f16", "garbage", "Q80"}) {
+            setenv("EDGEVISOR_PP_FLOAT_TYPE", text, 1);
+            bool rejected = false;
+            try { (void)parseArgs(2, defaults); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+        unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32 && !args.ppFloatTypeExplicit);
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32 && !args.ppFloatTypeExplicit);
+        unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+    }
+
     return 0;
 }

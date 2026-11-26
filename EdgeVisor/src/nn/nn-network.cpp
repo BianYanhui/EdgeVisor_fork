@@ -2210,6 +2210,7 @@ void NnNetwork::resetStats() {
         sentBytes[i] = 0;
         recvBytes[i] = 0;
     }
+    resetPpCommStats();
 }
 
 int NnNetwork::getSocketIndexForNode(NnUint targetNodeIndex, NnUint myNodeIndex, bool includeInactive) const {
@@ -3325,6 +3326,9 @@ static void sendPpToNext(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer,
     // the stage after a dead peer, so the layer output is not recomputed here.
     network->saveLastPpActivation(buffer, nBytes);
     network->sendToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex, buffer, nBytes);
+    // Wire accounting: one call per token per boundary hop. Two relaxed atomic
+    // adds after the write, so the decode path is unchanged in any measurable way.
+    network->notePpSendWire(nBytes);
 }
 
 // The previous stage is whoever must replay. It is listening on its socket to
@@ -3357,6 +3361,9 @@ static void recvPpFromPrev(NnNetwork *network, NnUint myNodeIndex, NnByte *buffe
     const NnUint prevStageIndex = getPpPrevStageIndex(plan, slot);
     if (prevStageIndex == (NnUint)-1 || prevStageIndex >= plan->nStages) return;
     network->recvFromNode(plan->stages[prevStageIndex].rootNodeIndex, myNodeIndex, buffer, nBytes);
+    // Symmetric to the send side: the received byte count is the wire format
+    // the sender chose, which is how a stage verifies it got Q80 and not FP32.
+    network->notePpRecvWire(nBytes);
 }
 
 static void syncPpSend(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, NnSize nBytes, 

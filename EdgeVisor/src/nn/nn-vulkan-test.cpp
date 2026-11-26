@@ -515,6 +515,52 @@ void testCast_F32_Q80() {
         });
 }
 
+// F32 -> Q80 -> F32 round trip: the PP activation wire path. The shader pair is
+// cast-forward-f32-q80 (quantize on the sender) and cast-forward-q80-f32
+// (dequantize on the receiver), and after both the activation has to land back
+// on the original FP32 values within Q80's per-block error.
+template <NnUint dim, NnUint nZ>
+void testCast_F32_Q80_F32_RoundTrip() {
+    execute(
+        [](NnNetConfigBuilder *netBuilder, NnNodeConfigBuilder *nodeBuilder, NnSegmentConfigBuilder *segmentBuilder) {
+            NnUint xPipeIndex = netBuilder->addPipe("X", size3D(F_32, nZ, N_BATCHES, dim));
+            NnUint qPipeIndex = netBuilder->addPipe("X_PP", size3D(F_Q80, nZ, N_BATCHES, dim));
+            NnUint yPipeIndex = netBuilder->addPipe("Y", size3D(F_32, nZ, N_BATCHES, dim));
+            segmentBuilder->addOp(
+                OP_CAST, "pp_cast_out", 0,
+                pointerBatchConfig(SRC_PIPE, xPipeIndex),
+                pointerBatchConfig(SRC_PIPE, qPipeIndex),
+                size0(),
+                NnCastOpCodeConfig{});
+            segmentBuilder->addOp(
+                OP_CAST, "pp_cast_in", 0,
+                pointerBatchConfig(SRC_PIPE, qPipeIndex),
+                pointerBatchConfig(SRC_PIPE, yPipeIndex),
+                size0(),
+                NnCastOpCodeConfig{});
+        },
+        [](NnExecutor *executor, NnNetExecution *execution, NnVulkanDevice *device) {
+            // arrange
+            execution->setBatchSize(N_BATCHES);
+            float *xPipe = (float *)execution->pipes[0];
+            float *yPipe = (float *)execution->pipes[2];
+
+            for (NnUint i = 0; i < nZ * N_BATCHES * dim; i++)
+                xPipe[i] = (float)(i + 1);
+
+            // act
+            executor->forward();
+
+            // assert: the round trip is the CPU oracle applied to the same row
+            for (NnUint i = 0; i < nZ * N_BATCHES * dim; i++) {
+                const float expectedV = (float)(i + 1);
+                const float change = (yPipe[i] - expectedV) / expectedV;
+                assertFloat(i, change, 0.0, 0.009f);
+            }
+            printOk("testCast_F32_Q80_F32_RoundTrip");
+        });
+}
+
 template <NnRopeType ropeType, void (*assertOutput)(float *x0, float *x1)>
 void testRope_F32_F32() {
     #define ROPE_DIM 2048
@@ -1543,6 +1589,11 @@ int main() {
 
     testCast_F32_Q80<256, 1>();
     testCast_F32_Q80<64, 4>();
+
+    // PP activation wire path: quantize on the sender, dequantize on the
+    // receiver, including the aligned-view slice the graph builder can produce.
+    testCast_F32_Q80_F32_RoundTrip<256, 1>();
+    testCast_F32_Q80_F32_RoundTrip<128, 4>();
 
     testRopeLlama_F32_F32();
     testRopeFalcon_F32_F32();

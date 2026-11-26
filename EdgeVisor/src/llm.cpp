@@ -366,6 +366,28 @@ static NnFloatType parseKvFloatTypeEnv(const char *text, NnFloatType fallback, b
     return fallback;
 }
 
+// --pp-float-type / EDGEVISOR_PP_FLOAT_TYPE. Deliberately a separate parser
+// from the KV one: the PP wire format is an activation precision, so the KV
+// aliases (q4/q2) and the container types (q40/f16) are not valid here.
+NnFloatType parsePpFloatTypeValue(const char *text) {
+    if (text == nullptr) throw std::runtime_error("Missing PP float type");
+    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) return F_32;
+    if (std::strcmp(text, "q80") == 0 || std::strcmp(text, "q8") == 0) return F_Q80;
+    throw std::runtime_error(std::string("Invalid PP float type (expected f32 or q80): ") + text);
+}
+
+// Environment form used by loadLlmHeader. Same contract as the KV one: an
+// unparsable value fails the header load rather than silently building a
+// different graph than the run asked for.
+static NnFloatType parsePpFloatTypeEnv(const char *text) {
+    try {
+        return parsePpFloatTypeValue(text);
+    } catch (const std::exception &) {
+        throw std::runtime_error(std::string("EDGEVISOR_PP_FLOAT_TYPE must be one of f32, fp32, q80, q8 (got ")
+            + text + ")");
+    }
+}
+
 static NnSize calculateLayerBytes(LlmHeader* h, NnSize3D moeGateSize, NnSize3D rmsNormSize, NnSize3D qkRmsNormSize) {
     NnSize bytes = 0;
     // Q, K, V, WO
@@ -405,6 +427,10 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
     header.moeHiddenDim = 0u;
     header.kvFloatType = F_32;
     header.shadowKvType = F_32;
+    // The PP wire precision never follows weightType/syncType: a Q80 weight
+    // model still ships FP32 activations between stages unless the run asks
+    // for Q80 explicitly (--pp-float-type or EDGEVISOR_PP_FLOAT_TYPE).
+    header.ppFloatType = F_32;
 
     std::unique_ptr<FILE, int(*)(FILE *)> fdPtr(fopen(path, "rb"), fclose);
     FILE *fd = fdPtr.get();
@@ -483,6 +509,9 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
     }
     if (const char *shadowEnv = std::getenv("EDGEVISOR_SHADOW_KV_TYPE")) {
         if (shadowEnv[0] != '\0') header.shadowKvType = parseKvFloatTypeEnv(shadowEnv, F_32, true);
+    }
+    if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
+        if (ppEnv[0] != '\0') header.ppFloatType = parsePpFloatTypeEnv(ppEnv);
     }
     return header;
 }
@@ -639,6 +668,8 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
     n.zqPipeIndex = zqPipeIndex;
     // Keep the same control pipe layout as the uneven build (unused in uniform mode).
     n.planPipeIndex = netBuilder.addPipe("PLN", size2D(F_32, nBatches, 8));
+    // This builder has no PP handoff, so the wire pipe is the activation pipe.
+    n.ppWirePipeIndex = n.xPipeIndex;
 
     n.kvAggKPipeIndex = (NnUint)-1;
     n.kvAggVPipeIndex = (NnUint)-1;
@@ -1574,11 +1605,14 @@ static NnNodeConfig buildLlmNodeInternal(
     NnUint ppRecvHoldBufferIndex = 0u;
     if (!isFirstStage) {
         // 创建一个专门的 Segment 来处理接收
+        const bool ppWireQuant = (h->ppFloatType == F_Q80);
         NnSegmentConfigBuilder ppRecvSeg;
         
         // A. 接收 (仅 Stage Root 执行，在 Synchronizer 里判断)
-        // 数据写入 n->xPipeIndex (复用这个 Pipe 作为 Buffer)
-        ppRecvSeg.addSync(n->xPipeIndex, SYNC_PP_RECV);
+        // F_32: 数据写入 n->xPipeIndex (复用这个 Pipe 作为 Buffer)
+        // Q80: wire 字节先落在独立的 X_PP pipe (Q80 blocks)，由下一段的
+        //      pp_cast_in 反量化回 F_32 的 X，TP 广播仍在 F_32 上完成。
+        ppRecvSeg.addSync(ppWireQuant ? n->ppWirePipeIndex : n->xPipeIndex, SYNC_PP_RECV);
         
         // B. 广播 (Stage Root -> Stage Workers)
         // 因为 SYNC_PP_RECV 只有 Root 有数据，必须马上广播给 TP 组内的其他人
@@ -1586,9 +1620,23 @@ static NnNodeConfig buildLlmNodeInternal(
         // 或者简单点：PP 只支持 "Stage Root 也是 Cluster Root" 的情况？
         // 正确做法：修改 syncWithRoot 支持 group。
         // 暂时假设：Stage 内部使用 SYNC_WITH_ROOT 广播 (需要 syncWithRoot 支持局部广播)
-        ppRecvSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT); 
-
+        // Q80 下这条广播推迟到 pp_cast_in 之后，见下。
+        if (!ppWireQuant) ppRecvSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT); 
+        
         addSegmentLogged(ppRecvSeg, "pp_recv", startLayer);
+
+        if (ppWireQuant) {
+            // 段 2: 先在本节点把 X_PP (Q80) 反量化进 X (F_32)，再用 F_32 的
+            // SYNC_WITH_ROOT 把激活广播给同 stage 的 TP worker。TP 同步精度
+            // 保持 FP32 不变，只有跨 stage 的 wire 字节变成 Q80。
+            NnSegmentConfigBuilder ppCastInSeg;
+            ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
+                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            ppCastInSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
+            addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+        }
 
         // pp_cast_out reuses the X pipe for the outgoing activation. Left-boundary
         // shadow runs after that send, so it must read the activation that arrived
@@ -2507,11 +2555,16 @@ static NnNodeConfig buildLlmNodeInternal(
         }
 
         NnSegmentConfigBuilder ppSendSeg;
+        // The cast target is the wire pipe: X when the activation stays FP32
+        // (the historical graph), X_PP when it ships as Q80. Because the cast
+        // and the sync name the same pipe, a right-boundary splice that re-runs
+        // pp_cast_out on its own emits the Q80 bytes too, and the snapshot
+        // saveLastPpActivation keeps is already wire-format for failover replay.
         ppSendSeg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
             pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
-            pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+            pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
             size0(), NnCastOpCodeConfig{});
-        ppSendSeg.addSync(n->xPipeIndex, SYNC_PP_SEND);
+        ppSendSeg.addSync(n->ppWirePipeIndex, SYNC_PP_SEND);
         addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
     }
 
@@ -2929,6 +2982,21 @@ LlmNet buildLlmNetUneven(LlmHeader *h, NnUint nNodes, NnUint nBatches, const NnU
     n.zqPipeIndex = netBuilder.addPipe("ZQ", size2D(h->syncType, nBatches, h->dim * nNodes)); // Safe size
     // Control pipe for hard migration barrier/apply (CPU-only test hook)
     n.planPipeIndex = netBuilder.addPipe("PLN", size2D(F_32, nBatches, 8));
+    // PP activation wire pipe. F_32 reuses X, so a default run allocates
+    // nothing extra and every graph index stays exactly as it was. Q80 needs
+    // its own pipe because X must stay FP32: the in-stage activation, the
+    // shadow/takeover scratch and the rollback path all read and write the
+    // FP32 bytes, and a Q80 X would change all of them at once.
+    n.ppWirePipeIndex = n.xPipeIndex;
+    if (h->ppFloatType == F_Q80) {
+        if ((h->dim % Q80_BLOCK_SIZE) != 0u) {
+            throw std::runtime_error("PP Q80 activation requires a 32-aligned model dim (dim "
+                + std::to_string((unsigned long)h->dim) + ")");
+        }
+        n.ppWirePipeIndex = netBuilder.addPipe("X_PP", size2D(F_Q80, nBatches, h->dim));
+    } else if (h->ppFloatType != F_32) {
+        throw std::runtime_error("Unsupported PP float type for the activation wire");
+    }
 
     n.kvAggKPipeIndex = (NnUint)-1;
     n.kvAggVPipeIndex = (NnUint)-1;

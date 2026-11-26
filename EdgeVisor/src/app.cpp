@@ -246,6 +246,13 @@ static void logKvSummary(const char *role, NnUint nodeIndex, const NnExecutor &e
     std::fflush(stdout);
 }
 
+// PP activation traffic for one finished session. Printed for every PP run
+// (i.e. whenever this node participates in a stage handoff), because the wire
+// byte count is the whole point of --pp-float-type: a 3072-dim activation is
+// 12288 bytes per token per boundary at F_32 and 3264 at Q80.
+static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &executor, NnNetwork *network, const NnNetConfig *netConfig);
+
+
 
 // E5 test-only phase marker.  It is a no-op unless EDGEVISOR_E5_PHASE_LOG is
 // configured; the optional hold lets an external fault injector land inside
@@ -453,6 +460,35 @@ static NnUint findPipeIndexByName(const NnNetConfig *netConfig, const char *name
         if (pipeName != nullptr && std::strcmp(pipeName, name) == 0) return i;
     }
     return (NnUint)-1;
+}
+
+// PP activation traffic for one finished session. Printed for every PP run
+// (i.e. whenever this node participates in a stage handoff), because the wire
+// byte count is the whole point of --pp-float-type: a 3072-dim activation is
+// 12288 bytes per token per boundary at F_32 and 3264 at Q80.
+static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &executor, NnNetwork *network, const NnNetConfig *netConfig) {
+    if (!executor.hasPpHop()) return;
+    NnNetwork::NnPpCommStats stats{};
+    if (network != nullptr) stats = network->getPpCommStats();
+    const NnFloatType wireType = executor.ppWireFloatType();
+    // The activation width is read from the graph's X pipe, which every PP
+    // stage has and which stays F_32 even when the wire pipe is Q80.
+    NnUint dim = 0u;
+    const NnUint xPipeIndex = findPipeIndexByName(netConfig, "X");
+    if (xPipeIndex != (NnUint)-1) dim = netConfig->pipes[xPipeIndex].size.x;
+    std::printf("[pp-comm] role=%s node=%u pp_float_type=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu "
+                "send_calls=%llu send_wire_bytes=%llu recv_calls=%llu recv_wire_bytes=%llu\n",
+        role == nullptr ? "unknown" : role,
+        (unsigned)nodeIndex,
+        floatTypeToString(wireType),
+        dim > 0u ? (size_t)getBytes(wireType, dim) : (size_t)0u,
+        dim > 0u ? (size_t)getBytes(F_32, dim) : (size_t)0u,
+        stats.sendCalls,
+        stats.sendWireBytes,
+        stats.recvCalls,
+        stats.recvWireBytes);
+    std::fflush(stdout);
+    executor.logPpPerf();
 }
 
 static NnBubbleShadowStats runBubbleShadowKv(NnExecutor *executor, const char *who, NnUint nodeIndex, NnUint position, NnUint batchSize) {
@@ -911,6 +947,7 @@ static void writeBootstrapPacket(NnNetwork *network, NnUint socketIndex, const A
     p.syncType = (NnUint)args->syncType;
     p.kvFloatType = (NnUint)args->kvFloatType;
     p.shadowKvType = (NnUint)args->shadowKvType;
+    p.ppFloatType = (NnUint)args->ppFloatType;
     p.modelPathLen = 0u;
     p.ratiosLen = 0u;
     p.primarySkipLayersLen = 0u;
@@ -1153,6 +1190,8 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
     args.shadowKvType = F_32;
     args.kvFloatTypeExplicit = false;
     args.shadowKvTypeExplicit = false;
+    args.ppFloatType = F_32;
+    args.ppFloatTypeExplicit = false;
     if (const char *kvEnv = std::getenv("EDGEVISOR_KV_FLOAT_TYPE")) {
         if (kvEnv[0] != '\0') {
             args.kvFloatType = parseKvFloatTypeValue(kvEnv, false);
@@ -1163,6 +1202,12 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
         if (shadowEnv[0] != '\0') {
             args.shadowKvType = parseKvFloatTypeValue(shadowEnv, true);
             args.shadowKvTypeExplicit = true;
+        }
+    }
+    if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
+        if (ppEnv[0] != '\0') {
+            args.ppFloatType = parsePpFloatTypeValue(ppEnv);
+            args.ppFloatTypeExplicit = true;
         }
     }
     args.pointerSwizzlingModeStr = nullptr;
@@ -1561,6 +1606,9 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
         } else if (std::strcmp(name, "--shadow-kv-type") == 0) {
             args.shadowKvType = parseKvFloatTypeValue(value, true);
             args.shadowKvTypeExplicit = true;
+        } else if (std::strcmp(name, "--pp-float-type") == 0) {
+            args.ppFloatType = parsePpFloatTypeValue(value);
+            args.ppFloatTypeExplicit = true;
         } else if (std::strcmp(name, "--pointer-swizzling-mode") == 0) {
             args.pointerSwizzlingModeStr = value;
         } else if (std::strcmp(name, "--jit-mode") == 0) {
@@ -8278,11 +8326,28 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     else args->kvFloatType = header.kvFloatType;
     if (args->shadowKvTypeExplicit) header.shadowKvType = args->shadowKvType;
     else args->shadowKvType = header.shadowKvType;
+    // Same precedence for the PP activation precision. loadLlmHeader leaves it
+    // at F_32 unless the environment named one, so an unflagged run of a Q80
+    // weight model still ships FP32 activations.
+    if (args->ppFloatTypeExplicit) header.ppFloatType = args->ppFloatType;
+    else args->ppFloatType = header.ppFloatType;
     g_runtimePrimaryKvType = header.kvFloatType;
     g_runtimeShadowKvType = header.shadowKvType;
     if (header.kvFloatType != F_32 || header.shadowKvType != F_32) {
         std::printf("💡 [kv-precision] primary=%s shadow=%s\n",
             floatTypeToString(header.kvFloatType), floatTypeToString(header.shadowKvType));
+        std::fflush(stdout);
+    }
+    // PP activation precision. Printed whenever the run has a pipeline (so the
+    // byte counts are meaningful) or the wire format is not plain FP32.
+    if (header.ppFloatType != F_32 || nNodes > 1u) {
+        const NnSize wireBytesPerTok = getBytes(header.ppFloatType, header.dim);
+        const NnSize fp32BytesPerTok = getBytes(F_32, header.dim);
+        std::printf("💡 [pp-precision] activation=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu ratio=%.4f\n",
+            floatTypeToString(header.ppFloatType),
+            (size_t)wireBytesPerTok,
+            (size_t)fp32BytesPerTok,
+            fp32BytesPerTok > 0u ? (double)wireBytesPerTok / (double)fp32BytesPerTok : 0.0);
         std::fflush(stdout);
     }
     if (header.shadowKvType != F_32 && !args->enableStageFullWeights) {
@@ -8614,6 +8679,9 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     logKvSummary("root", 0u, executor, args->benchmark);
     // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
     executor.logKvPerf();
+    // PP activation traffic + activation wire format. [pp-comm] prints for any
+    // PP run; [pp-perf] only when PP (or KV) op timing was asked for.
+    logPpCommSummary("root", 0u, executor, network, &net.netConfig);
     edgevisorIoProbeFlush("root-inference");
 }
 
@@ -9433,6 +9501,15 @@ void runWorkerApp(AppCliArgs *args) {
         else setenv("EDGEVISOR_SHADOW_KV_TYPE", bootShadowKvType == F_Q2_KV ? "q2" : "f32", 1);
         g_runtimePrimaryKvType = bootKvFloatType;
         g_runtimeShadowKvType = bootShadowKvType;
+        // PP activation precision travels with the graph, so the worker's
+        // header loads (plan sizing, temp net, final net) all agree with the
+        // root. Only f32/q80 are valid here; anything else falls back to FP32,
+        // which is the pre-Q80 behaviour.
+        const NnFloatType bootPpFloatType = boot.ppFloatType == (NnUint)F_Q80 ? F_Q80 : F_32;
+        args->ppFloatType = bootPpFloatType;
+        args->ppFloatTypeExplicit = bootPpFloatType != F_32;
+        if (bootPpFloatType == F_32) unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+        else setenv("EDGEVISOR_PP_FLOAT_TYPE", "q80", 1);
         const bool bootBenchmarkEnabled = boot.benchmarkEnabled != 0u;
         const bool bootEnablePlanBarrier = boot.enablePlanBarrier != 0u;
         const bool bootEnableStageFullWeights = boot.enableStageFullWeights != 0u;
@@ -10122,6 +10199,9 @@ void runWorkerApp(AppCliArgs *args) {
         logKvSummary("worker", nodeConfig.nodeIndex, executor, bootBenchmarkEnabled);
         // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
         executor.logKvPerf();
+        // PP activation traffic for this worker's hop, plus [pp-perf] when the
+        // PP (or KV) op timing switch was exported to it.
+        logPpCommSummary("worker", nodeConfig.nodeIndex, executor, network, &netConfig);
         } catch (const std::exception &e) {
             std::printf("🚨 Worker session ended: %s\n", e.what());
             std::fflush(stdout);
