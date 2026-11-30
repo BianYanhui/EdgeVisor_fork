@@ -158,6 +158,12 @@ public:
     // charge the entire segment to whichever op happened to be op 0.
     virtual bool kvOpTimingPerOpInBackend() const { return false; }
 
+    // True when one forward() call runs the whole segment: only the op-0 step
+    // does any work and every other op index returns immediately. A dynamic PP
+    // cast is always its own one-op segment, so gating that step is safe; this
+    // hook tells the failover splice whether re-running op 0 is enough.
+    virtual bool executesWholeSegmentPerForward() const { return false; }
+
     // Counter block the backend records into when it times ops itself. Set
     // once, and only when KV op timing is enabled; null means off.
     virtual void setKvOpTimingSink(NnKvOpTiming * /*sink*/) {}
@@ -190,9 +196,26 @@ public:
 };
 
 class NnFakeNodeSynchronizer : public NnNodeSynchronizer {
-public:
-    ~NnFakeNodeSynchronizer() override {};
-    void sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) override;
+    public:
+        ~NnFakeNodeSynchronizer() override {};
+        void sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) override;
+};
+
+// Shared decision state for --pp-float-type dynamic. The executor gates which
+// PP cast segment runs for the token being forwarded, and the synchronizer
+// writes/reads the matching 8-byte framing header. Both must see the same two
+// numbers, so the app allocates one of these and hands it to both.
+//
+// `active` stays 0 for a static f32/q80 run: nothing reads or writes this
+// struct then, and the wire format is exactly what it was.
+struct NnPpDynamicState {
+    // Wire kind the *next* PP send should use: 0 = F32, 1 = Q80.
+    std::atomic<NnUint> sendMode{0u};
+    // Wire kind of the packet the last SYNC_PP_RECV accepted, which tells the
+    // receiver whether pp_cast_in has anything to do for this token.
+    std::atomic<NnUint> lastRecvMode{0u};
+    // 1 once the graph was built with ppDynamicMode.
+    std::atomic<NnUint> active{0u};
 };
 
 class NnNetExecution {
@@ -308,6 +331,10 @@ typedef struct {
     // executor threads are blocked in sync(). Null in tests that drive
     // executeStep without an executor.
     NnExecutor *executor;
+    // --pp-float-type dynamic only: the wire-mode decision shared with the
+    // transport. Null for a static f32/q80 run, so every existing code path
+    // takes exactly the branch it took before.
+    NnPpDynamicState *ppDynamic;
 } NnExecutorContext;
 
 typedef struct {
@@ -387,6 +414,14 @@ private:
     NnFloatType ppWireFloatType_;
     // True when this node's graph carries a SYNC_PP_SEND or SYNC_PP_RECV step.
     bool hasPpHop_;
+    // True when the graph was built with ppDynamicMode (--pp-float-type
+    // dynamic). Both PP casts exist then and this node gates one of them per
+    // token from `ppDynamic`; a static run leaves it false and runs the
+    // single-cast graph it has always run.
+    bool ppDynamicMode_;
+    // The wire-mode latch shared with the transport. Only meaningful when
+    // ppDynamicMode_ is true.
+    mutable NnPpDynamicState ppDynamicState_;
     NnBubbleShadowStats runBubbleShadowRedundantInternal(NnUint budgetUs, bool allowWhileRunning);
     NnBubbleShadowStats runBubbleShadowRedundantChunk(NnUint budgetUs, bool allowWhileRunning);
     bool isRedundantLayerActive(NnUint layerIndex) const;
@@ -495,6 +530,38 @@ public:
     // True when this node's graph carries a PP handoff, which is what makes a
     // [pp-comm] line meaningful for it.
     bool hasPpHop() const { return hasPpHop_; }
+    // True when the graph was built with --pp-float-type dynamic: both PP casts
+    // exist and the wire kind is chosen per token at runtime.
+    bool ppDynamicMode() const { return ppDynamicMode_; }
+    // A worker does not build the graph itself (it deserializes the root's node
+    // config, which carries no op names), so the app tells it. The cast gate is
+    // driven by the op names this executor did see, so this only turns on the
+    // transport-side decision; an op that is not in the graph cannot be gated.
+    void setPpDynamicMode(bool enabled) {
+        if (!enabled) return;
+        ppDynamicMode_ = true;
+        ppDynamicState_.active.store(1u, std::memory_order_relaxed);
+        if (context.ppDynamic == nullptr) context.ppDynamic = &ppDynamicState_;
+    }
+    // Shared decision state the transport reads/writes. Null when this node has
+    // no PP hop or the graph is static.
+    NnPpDynamicState *ppDynamicState() {
+        return ppDynamicMode_ ? &ppDynamicState_ : nullptr;
+    }
+    // Wire kind the next PP send should use (0 = F32, 1 = Q80). Always F32 for
+    // a static graph, which is the mode its single cast implies.
+    NnUint getPpSendWireMode() const {
+        return ppDynamicMode_ ? ppDynamicState_.sendMode.load(std::memory_order_relaxed) : 0u;
+    }
+    void setPpSendWireMode(NnUint mode) {
+        ppDynamicState_.sendMode.store(mode, std::memory_order_relaxed);
+    }
+    NnUint getLastRecvPpWireMode() const {
+        return ppDynamicMode_ ? ppDynamicState_.lastRecvMode.load(std::memory_order_relaxed) : 0u;
+    }
+    void setLastRecvPpWireMode(NnUint mode) {
+        ppDynamicState_.lastRecvMode.store(mode, std::memory_order_relaxed);
+    }
     NnUint nodeIndex() const { return nodeConfig != nullptr ? nodeConfig->nodeIndex : 0u; }
     NnUint getTotalTime(NnExecutorStepType type);
 };

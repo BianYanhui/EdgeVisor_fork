@@ -334,16 +334,14 @@ static float convertNormEpsilon(int value) {
 
 // --kv-float-type / --shadow-kv-type value parsing, shared with the
 // environment forms (EDGEVISOR_KV_FLOAT_TYPE / EDGEVISOR_SHADOW_KV_TYPE).
-// `shadow` selects the Q2 alias set; the primary cache never quantizes to Q2
-// because it is the precision a takeover promotes *to*.
+// `shadow` selects the shadow alias set, which accepts Q4 as well as Q2: a
+// shadow cache is either the same precision as the primary one (F32 / Q4) or
+// the cheap precision a takeover promotes away from (Q2). The primary cache
+// never quantizes to Q2 because it is the precision a takeover promotes *to*.
 NnFloatType parseKvFloatTypeValue(const char *text, bool shadow) {
     if (text == nullptr) throw std::runtime_error("Missing KV float type");
     if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) return F_32;
-    if (std::strcmp(text, "q4") == 0 || std::strcmp(text, "q4_kv") == 0) {
-        if (shadow)
-            throw std::runtime_error("Shadow KV type only supports f32 or q2 (got " + std::string(text) + ")");
-        return F_Q4_KV;
-    }
+    if (std::strcmp(text, "q4") == 0 || std::strcmp(text, "q4_kv") == 0) return F_Q4_KV;
     if (std::strcmp(text, "q2") == 0 || std::strcmp(text, "q2_kv") == 0) {
         if (!shadow)
             throw std::runtime_error("Primary KV type only supports f32 or q4 (got " + std::string(text) + ")");
@@ -360,7 +358,7 @@ static NnFloatType parseKvFloatTypeEnv(const char *text, NnFloatType fallback, b
         return parseKvFloatTypeValue(text, shadow);
     } catch (const std::exception &) {
         throw std::runtime_error(std::string(shadow ? "EDGEVISOR_SHADOW_KV_TYPE" : "EDGEVISOR_KV_FLOAT_TYPE")
-            + " must be one of " + (shadow ? "f32, fp32, q2, q2_kv" : "f32, fp32, q4, q4_kv")
+            + " must be one of " + (shadow ? "f32, fp32, q4, q4_kv, q2, q2_kv" : "f32, fp32, q4, q4_kv")
             + " (got " + text + ")");
     }
     return fallback;
@@ -369,21 +367,47 @@ static NnFloatType parseKvFloatTypeEnv(const char *text, NnFloatType fallback, b
 // --pp-float-type / EDGEVISOR_PP_FLOAT_TYPE. Deliberately a separate parser
 // from the KV one: the PP wire format is an activation precision, so the KV
 // aliases (q4/q2) and the container types (q40/f16) are not valid here.
-NnFloatType parsePpFloatTypeValue(const char *text) {
+//
+// "dynamic" / "auto" is a third *mode*, not a fourth precision: the graph is
+// built exactly like q80 (both casts exist, X_PP is allocated so the
+// 32-alignment guard applies) and the transport picks F32 or Q80 per token
+// from the measured link bandwidth.
+NnFloatType parsePpFloatTypeConfig(const char *text, NnFloatType *outType, bool *outDynamic) {
     if (text == nullptr) throw std::runtime_error("Missing PP float type");
-    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) return F_32;
-    if (std::strcmp(text, "q80") == 0 || std::strcmp(text, "q8") == 0) return F_Q80;
-    throw std::runtime_error(std::string("Invalid PP float type (expected f32 or q80): ") + text);
+    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) {
+        if (outType != nullptr) *outType = F_32;
+        if (outDynamic != nullptr) *outDynamic = false;
+        return F_32;
+    }
+    if (std::strcmp(text, "q80") == 0 || std::strcmp(text, "q8") == 0) {
+        if (outType != nullptr) *outType = F_Q80;
+        if (outDynamic != nullptr) *outDynamic = false;
+        return F_Q80;
+    }
+    if (std::strcmp(text, "dynamic") == 0 || std::strcmp(text, "auto") == 0) {
+        if (outType != nullptr) *outType = F_Q80;
+        if (outDynamic != nullptr) *outDynamic = true;
+        return F_Q80;
+    }
+    throw std::runtime_error(std::string("Invalid PP float type (expected f32, q80, dynamic or auto): ") + text);
+}
+
+NnFloatType parsePpFloatTypeValue(const char *text) {
+    return parsePpFloatTypeConfig(text, nullptr, nullptr);
 }
 
 // Environment form used by loadLlmHeader. Same contract as the KV one: an
 // unparsable value fails the header load rather than silently building a
 // different graph than the run asked for.
-static NnFloatType parsePpFloatTypeEnv(const char *text) {
+static NnFloatType parsePpFloatTypeEnv(const char *text, bool *outDynamic = nullptr) {
     try {
-        return parsePpFloatTypeValue(text);
+        NnFloatType type = F_32;
+        bool dynamic = false;
+        parsePpFloatTypeConfig(text, &type, &dynamic);
+        if (outDynamic != nullptr) *outDynamic = dynamic;
+        return type;
     } catch (const std::exception &) {
-        throw std::runtime_error(std::string("EDGEVISOR_PP_FLOAT_TYPE must be one of f32, fp32, q80, q8 (got ")
+        throw std::runtime_error(std::string("EDGEVISOR_PP_FLOAT_TYPE must be one of f32, fp32, q80, q8, dynamic, auto (got ")
             + text + ")");
     }
 }
@@ -431,6 +455,7 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
     // model still ships FP32 activations between stages unless the run asks
     // for Q80 explicitly (--pp-float-type or EDGEVISOR_PP_FLOAT_TYPE).
     header.ppFloatType = F_32;
+    header.ppDynamicMode = false;
 
     std::unique_ptr<FILE, int(*)(FILE *)> fdPtr(fopen(path, "rb"), fclose);
     FILE *fd = fdPtr.get();
@@ -511,7 +536,11 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
         if (shadowEnv[0] != '\0') header.shadowKvType = parseKvFloatTypeEnv(shadowEnv, F_32, true);
     }
     if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
-        if (ppEnv[0] != '\0') header.ppFloatType = parsePpFloatTypeEnv(ppEnv);
+        if (ppEnv[0] != '\0') {
+            bool ppDynamic = false;
+            header.ppFloatType = parsePpFloatTypeEnv(ppEnv, &ppDynamic);
+            header.ppDynamicMode = ppDynamic;
+        }
     }
     return header;
 }
@@ -1605,7 +1634,12 @@ static NnNodeConfig buildLlmNodeInternal(
     NnUint ppRecvHoldBufferIndex = 0u;
     if (!isFirstStage) {
         // 创建一个专门的 Segment 来处理接收
-        const bool ppWireQuant = (h->ppFloatType == F_Q80);
+        //
+        // Dynamic mode receives a framed packet whose wire kind is only known
+        // after the header is read, so the receiver always lands it in the Q80
+        // pipe and pp_cast_in dequantizes into X. `lastRecvPpWireMode` then
+        // tells the executor whether that cast is needed at all.
+        const bool ppWireQuant = (h->ppFloatType == F_Q80 || h->ppDynamicMode);
         NnSegmentConfigBuilder ppRecvSeg;
         
         // A. 接收 (仅 Stage Root 执行，在 Synchronizer 里判断)
@@ -1629,13 +1663,35 @@ static NnNodeConfig buildLlmNodeInternal(
             // 段 2: 先在本节点把 X_PP (Q80) 反量化进 X (F_32)，再用 F_32 的
             // SYNC_WITH_ROOT 把激活广播给同 stage 的 TP worker。TP 同步精度
             // 保持 FP32 不变，只有跨 stage 的 wire 字节变成 Q80。
-            NnSegmentConfigBuilder ppCastInSeg;
-            ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
-                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
-                pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
-                size0(), NnCastOpCodeConfig{});
-            ppCastInSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
-            addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+            //
+            // Dynamic mode: an F32-framed packet already landed in X, so the
+            // cast must not run or it would overwrite the payload with a stale
+            // X_PP. The broadcast still has to run every token. A backend that
+            // executes a whole segment from its op-0 step (CUDA, Vulkan) cannot
+            // skip one op inside a segment, so the cast and the broadcast live
+            // in separate segments here and the executor gates the cast
+            // segment. The static Q80 graph keeps its single segment, so its
+            // graph and timing are unchanged.
+            if (h->ppDynamicMode) {
+                NnSegmentConfigBuilder ppCastInSeg;
+                ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
+                    pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                    pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+
+                NnSegmentConfigBuilder ppBroadcastSeg;
+                ppBroadcastSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
+                addSegmentLogged(ppBroadcastSeg, "pp_x_broadcast", startLayer);
+            } else {
+                NnSegmentConfigBuilder ppCastInSeg;
+                ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
+                    pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                    pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                ppCastInSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
+                addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+            }
         }
 
         // pp_cast_out reuses the X pipe for the outgoing activation. Left-boundary
@@ -2554,18 +2610,43 @@ static NnNodeConfig buildLlmNodeInternal(
             }
         }
 
-        NnSegmentConfigBuilder ppSendSeg;
-        // The cast target is the wire pipe: X when the activation stays FP32
-        // (the historical graph), X_PP when it ships as Q80. Because the cast
-        // and the sync name the same pipe, a right-boundary splice that re-runs
-        // pp_cast_out on its own emits the Q80 bytes too, and the snapshot
-        // saveLastPpActivation keeps is already wire-format for failover replay.
-        ppSendSeg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
-            pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
-            pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
-            size0(), NnCastOpCodeConfig{});
-        ppSendSeg.addSync(n->ppWirePipeIndex, SYNC_PP_SEND);
-        addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        if (h->ppDynamicMode) {
+            // Each cast gets its own one-op segment. A backend that runs a whole
+            // segment from its op-0 step can then be gated per cast without
+            // losing the other one, and the timing bracket stays one cast wide.
+            NnSegmentConfigBuilder ppCastQ80Seg;
+            ppCastQ80Seg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            addSegmentLogged(ppCastQ80Seg, "pp_cast_out", (endLayer > 0u ? endLayer - 1u : 0u));
+
+            NnSegmentConfigBuilder ppCastF32Seg;
+            ppCastF32Seg.addOp(OP_CAST, "pp_cast_out_f32", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            addSegmentLogged(ppCastF32Seg, "pp_cast_out_f32", (endLayer > 0u ? endLayer - 1u : 0u));
+
+            NnSegmentConfigBuilder ppSendSeg;
+            // The send always names X: for an F32 token that pipe *is* the
+            // payload, and for a Q80 token the blocks are already in X_PP.
+            ppSendSeg.addSync(n->xPipeIndex, SYNC_PP_SEND);
+            addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        } else {
+            NnSegmentConfigBuilder ppSendSeg;
+            // The cast target is the wire pipe: X when the activation stays FP32
+            // (the historical graph), X_PP when it ships as Q80. Because the cast
+            // and the sync name the same pipe, a right-boundary splice that re-runs
+            // pp_cast_out on its own emits the Q80 bytes too, and the snapshot
+            // saveLastPpActivation keeps is already wire-format for failover replay.
+            ppSendSeg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            ppSendSeg.addSync(n->ppWirePipeIndex, SYNC_PP_SEND);
+            addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        }
     }
 
     // 6. End Segment (Final Norm & Logits)
@@ -2987,8 +3068,12 @@ LlmNet buildLlmNetUneven(LlmHeader *h, NnUint nNodes, NnUint nBatches, const NnU
     // its own pipe because X must stay FP32: the in-stage activation, the
     // shadow/takeover scratch and the rollback path all read and write the
     // FP32 bytes, and a Q80 X would change all of them at once.
+    //
+    // ppDynamicMode is built as the Q80 graph plus an extra F32 cast on the
+    // send side: X_PP exists (and the 32-alignment guard applies) because the
+    // transport may pick Q80 for any given token.
     n.ppWirePipeIndex = n.xPipeIndex;
-    if (h->ppFloatType == F_Q80) {
+    if (h->ppFloatType == F_Q80 || h->ppDynamicMode) {
         if ((h->dim % Q80_BLOCK_SIZE) != 0u) {
             throw std::runtime_error("PP Q80 activation requires a 32-aligned model dim (dim "
                 + std::to_string((unsigned long)h->dim) + ")");

@@ -208,6 +208,10 @@ public:
     // The segment runs all of its ops inside one forward() call, so the KV op
     // account has to be taken per op inside executeOp().
     bool kvOpTimingPerOpInBackend() const override { return kvTimingSinkPtr != nullptr; }
+    // A CUDA segment runs every op inside the op-0 forward() call; the higher
+    // op indexes return immediately. The executor must not skip op 0 when it
+    // gates a dynamic PP cast.
+    bool executesWholeSegmentPerForward() const override { return true; }
     void setKvOpTimingSink(NnKvOpTiming *sink) override { kvTimingSinkPtr = sink; }
     NnKvOpTiming *kvOpTimingSink() const override { return kvTimingSinkPtr; }
 

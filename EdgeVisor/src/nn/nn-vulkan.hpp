@@ -151,6 +151,9 @@ public:
     // by two calls measures GPU work rather than just its command-buffer submit.
     // Only used by the [pp-perf] path, which is off unless asked for.
     void synchronize() override;
+    // A Vulkan segment also runs every op from the op-0 forward() call (higher
+    // indexes return immediately), so the executor must not gate away op 0.
+    bool executesWholeSegmentPerForward() const override { return true; }
     bool convertKvBufferPair(
         NnUint kBufferIndex,
         NnUint vBufferIndex,

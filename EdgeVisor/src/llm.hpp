@@ -86,6 +86,13 @@ typedef struct {
     // the KV caches, the logits and the TP sync buffers keep their own types.
     // F_32 (the default) reproduces the pre-Q80 graph byte for byte.
     NnFloatType ppFloatType;
+    // Real-time bandwidth-adaptive PP activation (--pp-float-type dynamic).
+    // When set, the graph carries both PP casts (pp_cast_out -> X_PP at F_Q80
+    // and pp_cast_out_f32 -> X at F_32) and the transport picks one per token
+    // from the measured link bandwidth. ppFloatType stays F_Q80 so X_PP is
+    // allocated and the 32-alignment guard applies; a static f32/q80 run keeps
+    // this false and reproduces the byte-for-byte static framing.
+    bool ppDynamicMode;
 } LlmHeader;
 
 enum RuntimeLayerRole : NnByte {
@@ -210,6 +217,12 @@ NnFloatType parseKvFloatTypeValue(const char *text, bool shadow);
 // and "q80" quantizes the activation crossing a stage boundary. Throws
 // std::runtime_error on anything else.
 NnFloatType parsePpFloatTypeValue(const char *text);
+
+// Same parser, plus the "dynamic" / "auto" form that asks for real-time
+// bandwidth-adaptive framing. `outType` is F_Q80 for dynamic too (so X_PP is
+// allocated and dim % 32 is checked) and `outDynamic` says which of the two it
+// was. `outDynamic` may be null. Throws std::runtime_error on anything else.
+NnFloatType parsePpFloatTypeConfig(const char *text, NnFloatType *outType, bool *outDynamic);
 
 // Sizes one K/V cache pair for `kvType` over `kvSlotCount` request slots.
 // F_32 keeps the plain (seqLen * slots, width) element layout; the KIVI types

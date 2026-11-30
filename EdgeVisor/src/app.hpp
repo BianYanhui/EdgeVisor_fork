@@ -125,8 +125,12 @@ public:
     // F_32 keeps the stage handoff at FP32; F_Q80 puts a Q80 activation on the
     // wire. ppFloatTypeExplicit records that the run named it, so the bootstrap
     // and the env round-trip do not overwrite the choice.
+    // ppDynamicMode is the "dynamic"/"auto" form: ppFloatType is then F_Q80 (so
+    // X_PP is allocated) and the transport picks F32 or Q80 per token from the
+    // measured link bandwidth.
     NnFloatType ppFloatType;
     bool ppFloatTypeExplicit;
+    bool ppDynamicMode;
 
     // worker
     NnUint port;
@@ -582,10 +586,14 @@ typedef struct {
     // same X_PP pipe and pp_cast_out/pp_cast_in segments the root did, so the
     // bootstrap has to carry the choice with the graph.
     NnUint ppFloatType;
+    // 0/1, --pp-float-type dynamic: the worker must build the two-cast graph
+    // (pp_cast_out + pp_cast_out_f32) and export
+    // EDGEVISOR_PP_FLOAT_TYPE=dynamic for its own header reloads.
+    NnUint ppDynamicMode;
 } LlmBootstrapPacket;
 
 static constexpr NnUint LLM_BOOTSTRAP_MAGIC = 0x4d424c44u; // 'DLBM' little-endian
-static constexpr NnUint LLM_BOOTSTRAP_VERSION = 17u;
+static constexpr NnUint LLM_BOOTSTRAP_VERSION = 18u;
 
 static constexpr NnUint LLM_SAMPLED_TOKEN_MAGIC = 0x4b545344u; // 'DSTK' little-endian
 static constexpr NnUint LLM_SAMPLED_TOKEN_VERSION = 1u;

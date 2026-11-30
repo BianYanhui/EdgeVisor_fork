@@ -188,6 +188,36 @@ static bool isPpCastTimedOp(const NnOpConfig *op) {
     return nameHas(op->name, "pp_cast_out") || nameHas(op->name, "pp_cast_in");
 }
 
+// --pp-float-type dynamic gates one PP cast per token from the wire-mode latch
+// the transport shares through NnExecutorContext::ppDynamic. The builder gives
+// each cast its own one-op segment precisely so this gate can drop exactly one
+// of them:
+//
+//   pp_cast_out      (X_PP at F_Q80) runs only when the wire kind is Q80
+//   pp_cast_out_f32  (X    at F_32)  runs only when the wire kind is F32
+//   pp_cast_in       (X_PP -> X)     runs only when the received packet was Q80,
+//                                    because an F32 packet already landed in X
+//
+// The segments that carry the syncs (pp_send, pp_x_broadcast) have no cast op,
+// so they always run: a token must still be sent, and X must still be
+// broadcast inside the stage, whichever wire kind it happens to use.
+static bool skipDynamicPpCastStep(NnExecutorStep *step, NnExecutorContext *context) {
+    if (context == nullptr || context->ppDynamic == nullptr) return false;
+    if (step == nullptr || step->type != STEP_EXECUTE_OP || step->opConfig == nullptr) return false;
+    if (step->opConfig->code != OP_CAST || step->opConfig->name == nullptr) return false;
+    if (context->ppDynamic->active.load(std::memory_order_relaxed) == 0u) return false;
+
+    const char *name = step->opConfig->name;
+    const bool isCastOutQ80 = std::strcmp(name, "pp_cast_out") == 0;
+    const bool isCastOutF32 = std::strcmp(name, "pp_cast_out_f32") == 0;
+    const bool isCastIn = std::strcmp(name, "pp_cast_in") == 0;
+    if (!isCastOutQ80 && !isCastOutF32 && !isCastIn) return false;
+
+    if (isCastOutQ80) return context->ppDynamic->sendMode.load(std::memory_order_relaxed) == 0u;
+    if (isCastOutF32) return context->ppDynamic->sendMode.load(std::memory_order_relaxed) != 0u;
+    return context->ppDynamic->lastRecvMode.load(std::memory_order_relaxed) == 0u;
+}
+
 // True when this op is one of the KV cache ops the timing mode reports: an
 // OP_SHIFT that writes K/V (role set, or a block_shift_k/v by name) or an
 // attention op, which is where the KV dequantization happens.
@@ -730,6 +760,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     , ppOpTimingEnabled_(ppOpTimingEnvEnabled())
     , ppWireFloatType_(F_32)
     , hasPpHop_(false)
+    , ppDynamicMode_(false)
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
         throw std::invalid_argument("Shadow KV requires one executor thread");
@@ -786,6 +817,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     // X_PP for Q80. A node with no PP hop never has one, so it stays F_32.
     ppWireFloatType_ = F_32;
     hasPpHop_ = false;
+    ppDynamicMode_ = false;
     for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
         const NnSegmentConfig &seg = nodeConfig->segments[s];
         if (seg.syncs == nullptr) continue;
@@ -799,6 +831,18 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             }
             break;
         }
+    }
+    // --pp-float-type dynamic is recognised from the graph, not from the
+    // environment: the sender's pp_send segment carries the extra
+    // "pp_cast_out_f32" op only when the builder was asked for both casts. That
+    // keeps a static run -- including one bootstrapped from a dynamic root that
+    // was not rebuilt -- from ever taking the dynamic path.
+    //
+    // A worker does not build that graph itself (it deserializes the root's node
+    // config, whose op names are not on the wire), so it is told by the
+    // executor's owner through setPpDynamicMode() instead.
+    for (NnUint s = 0; s < nodeConfig->nSegments && !ppDynamicMode_; ++s) {
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_out_f32")) ppDynamicMode_ = true;
     }
 
     segmentEnabled.reset(new std::atomic_uint8_t[nodeConfig->nSegments]);
@@ -901,6 +945,9 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     context.residencyStage = nullptr;
     context.nodeConfig = nodeConfig;
     context.executor = this;
+    // Publish the dynamic-PP decision state only when the graph was built for
+    // it, so the execute path's per-step branch is a single null check.
+    context.ppDynamic = ppDynamicMode_ ? &ppDynamicState_ : nullptr;
     // Publish the KV timing block only when the run asked for it. Null is the
     // signal every measurement path checks for, so this single assignment is
     // what keeps a normal run free of clock reads and device syncs.
@@ -1057,6 +1104,13 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
     if (shouldInjectTestComputeDelay(step, thread, context)) {
         const long delayUs = testComputeDelayConfig().delayUs;
         std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
+    }
+
+    // --pp-float-type dynamic: only the cast that matches this token's wire kind
+    // runs. The receiver's pp_cast_in is skipped for an F32-framed packet, which
+    // costs 0 us, and the segment's SYNC_WITH_ROOT still broadcasts X.
+    if (thread != nullptr && thread->threadIndex == 0u && skipDynamicPpCastStep(step, context)) {
+        return;
     }
 
     if (step->type == STEP_EXECUTE_OP) {
@@ -1972,9 +2026,28 @@ void NnExecutor::spliceRedundantLayersIntoSend(NnUint beginLayer, NnUint endLaye
             segmentEnabled[step.segmentIndex].load(std::memory_order_relaxed) == 0u) continue;
         step.segment->forward(step.arg0, 1u, 0u, batchSize);
     }
+    // Refresh the wire-format activation the failed send left behind. Static
+    // f32/q80 graphs have exactly one pp_cast_out, so this is the same single
+    // statement it always was. A dynamic graph has both casts, each in its own
+    // one-op segment, and only the one matching the current wire kind may run:
+    // the packet the retry sends is the one the framing header will describe.
+    const bool dynamic = (context.ppDynamic != nullptr &&
+                          context.ppDynamic->active.load(std::memory_order_relaxed) != 0u);
+    const NnUint sendMode = dynamic
+        ? context.ppDynamic->sendMode.load(std::memory_order_relaxed) : 0u;
     for (const NnExecutorStep &step : steps) {
         if (step.type != STEP_EXECUTE_OP || step.segment == nullptr || step.opConfig == nullptr) continue;
-        if (step.opConfig->name == nullptr || std::strcmp(step.opConfig->name, "pp_cast_out") != 0) continue;
+        if (step.opConfig->name == nullptr) continue;
+        const bool isCastQ80 = std::strcmp(step.opConfig->name, "pp_cast_out") == 0;
+        const bool isCastF32 = std::strcmp(step.opConfig->name, "pp_cast_out_f32") == 0;
+        if (!isCastQ80 && !isCastF32) continue;
+        if (dynamic) {
+            // Run only the cast the current wire kind needs.
+            if (isCastQ80 && sendMode == 0u) continue;
+            if (isCastF32 && sendMode != 0u) continue;
+        } else if (isCastF32) {
+            continue;
+        }
         step.segment->forward(step.arg0, 1u, 0u, batchSize);
     }
 }
@@ -2035,6 +2108,8 @@ void NnExecutor::setPpSyncEnabled(bool enabled) {
     if (segmentEnabled == nullptr || nodeConfig == nullptr) return;
     NnUint matched = 0u;
     NnUint castInMatched = 0u;
+    NnUint castOutF32Matched = 0u;
+    NnUint broadcastMatched = 0u;
     for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
         if (s >= segmentSyncProfileKinds.size()) continue;
         const NnByte kind = segmentSyncProfileKinds[s];
@@ -2052,12 +2127,29 @@ void NnExecutor::setPpSyncEnabled(bool enabled) {
             segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
             castInMatched += 1u;
         }
+        // A dynamic sender holds both casts, each in its own one-op segment.
+        // Bypassing the hop must silence the F32 one too; the executor already
+        // gates the Q80 one per token.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_out_f32")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            castOutF32Matched += 1u;
+        }
+        // A dynamic receiver broadcasts X in its own segment right after the
+        // (gated) cast. With the hop bypassed nothing has received a new
+        // activation, so that broadcast must not run either.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_x_broadcast")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            broadcastMatched += 1u;
+        }
     }
-    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u ppCastInSegs=%u\n",
+    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u ppCastInSegs=%u "
+                "ppCastOutF32Segs=%u ppXBroadcastSegs=%u\n",
         (unsigned)(nodeConfig ? nodeConfig->nodeIndex : 0u),
         enabled ? 1u : 0u,
         (unsigned)matched,
-        (unsigned)castInMatched);
+        (unsigned)castInMatched,
+        (unsigned)castOutF32Matched,
+        (unsigned)broadcastMatched);
     std::fflush(stdout);
 }
 

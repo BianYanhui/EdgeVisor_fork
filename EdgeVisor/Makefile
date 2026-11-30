@@ -175,7 +175,12 @@ nn-slice-test: src/nn/nn-slice-test.cpp nn-quants.o nn-core.o product-log.o
 	$(CXX) $(CXXFLAGS) src/nn/nn-slice-test.cpp nn-quants.o nn-core.o product-log.o -o $@ $(LIBS)
 nn-vulkan.o: src/nn/nn-vulkan.cpp
 	$(CXX) $(CXXFLAGS) -c $< -o $@
-nn-cuda.o: src/nn/nn-cuda.cu
+# nvcc does not emit the -MMD dependency files the C++ rules rely on, so a
+# header change (e.g. a new NnDevice virtual, which moves the vtable) would
+# leave a stale nn-cuda.o that links cleanly and then crashes at the first
+# virtual call. Depend on the headers explicitly instead.
+NN_CUDA_HEADERS := $(wildcard src/nn/*.hpp) $(wildcard src/*.hpp)
+nn-cuda.o: src/nn/nn-cuda.cu $(NN_CUDA_HEADERS)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 ifeq ($(EDGEVISOR_VULKAN),1)
@@ -287,6 +292,9 @@ pp-failover-network-test: src/test/test_pp_failover_network.cpp terminal-ui.o to
 
 # Optional model-backed test; controller synchronization is confined to this
 # executable. Build in CI, run on devices with user-prepared model files.
+pp-dynamic-controller-test: src/test/test_PpDynamicController.cpp nn-quants.o nn-core.o nn-executor.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o nn-test-runtime-stubs.o plan-command.o ablation.o io-profile.o product-log.o nn-network.o nn-network-local.o ${DEPS}
+	$(CXX) $(CXXFLAGS) $(filter %.cpp %.o,$^) -o $@ $(LIBS)
+
 reserved-join-test: src/test/test_reserved_join.cpp src/edgevisor.cpp terminal-ui.o token-timing.o nn-quants.o nn-network-local.o nn-network.o nn-core.o nn-executor.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o plan-command.o plan-controller.o tokenizer.o llm.o app.o ablation.o dynamic-layer.o tpot-algorithm.o algo2.o dynamic-tpot.o kv-collector.o ${DEPS}
 	$(CXX) $(CXXFLAGS) src/test/test_reserved_join.cpp $(filter %.o,$^) -o $@ $(LIBS)
 
@@ -296,7 +304,7 @@ delayed-sample-worker-test: src/test/test_delayed_sample.cpp src/edgevisor.cpp t
 # Model-free Linux acceptance gate. GPU builds run the same host-side tests.
 CHECK_TESTS := nn-cpu-test nn-cpu-ops-test tokenizer-test app-cli-test \
  dynamic-tpot-test algo2-test failover-gate-test token-timing-test device-profile-test \
- pp-failover-network-test uneven-llm-build-test
+ pp-failover-network-test uneven-llm-build-test pp-dynamic-controller-test
 .PHONY: check
 check: $(CHECK_TESTS) reserved-join-test delayed-sample-worker-test
 	@set -e; for test in $(CHECK_TESTS); do ./$$test; done

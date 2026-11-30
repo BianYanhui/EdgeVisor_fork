@@ -236,8 +236,30 @@ static void logKvMemory(const char *role, NnUint nodeIndex, const NnNodeConfig *
 
 // Print what the mixed-precision conversions cost once the run is over. Quiet
 // unless the run asked for a benchmark or something was actually converted.
-static void logKvSummary(const char *role, NnUint nodeIndex, const NnExecutor &executor, bool benchmark) {
-    if (!benchmark && executor.kvConvertCount() == 0u) return;
+// --pp-float-type dynamic needs one object to hold the wire-mode decision: the
+// executor gates which PP cast runs and the transport decides which payload the
+// framing header describes. `dynamic` comes from the run's own configuration
+// (CLI/env on the root, the bootstrap packet on a worker) rather than from the
+// built graph, because a last stage carries only pp_cast_in and would be
+// indistinguishable from a static Q80 receiver.
+//
+// Returns without touching anything for a static run, so its framing and byte
+// counts stay exactly what they were.
+static void enableNetworkPpDynamicMode(NnNetwork *network, NnExecutor &executor, bool dynamic,
+                                       const char *who, NnUint nodeIndex) {
+    if (!dynamic) return;
+    if (network == nullptr) return;
+    executor.setPpDynamicMode(true);
+    NnPpDynamicState *state = executor.ppDynamicState();
+    if (state == nullptr) return;
+    network->setPpDynamicMode(true);
+    network->setPpDynamicState(state);
+    std::printf("💡 [pp-precision] activation=dynamic(f32<->q80) role=%s node=%u cast_gate=executor wire_state=shared\n",
+        who == nullptr ? "unknown" : who, (unsigned)nodeIndex);
+    std::fflush(stdout);
+}
+
+static void logKvSummary(const char *role, NnUint nodeIndex, const NnExecutor &executor, bool benchmark) {    if (!benchmark && executor.kvConvertCount() == 0u) return;
     std::printf("[kv-summary] role=%s node=%u convert_count=%u convert_us=%llu\n",
         role == nullptr ? "unknown" : role,
         (unsigned)nodeIndex,
@@ -476,11 +498,15 @@ static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &exe
     NnUint dim = 0u;
     const NnUint xPipeIndex = findPipeIndexByName(netConfig, "X");
     if (xPipeIndex != (NnUint)-1) dim = netConfig->pipes[xPipeIndex].size.x;
+    // A dynamic run carries a wire kind per token, so the "one" wire format it
+    // reports is the F32 upper bound; the [pp-dynamic-summary] line below has
+    // the real split.
+    const char *wireName = executor.ppDynamicMode() ? "dynamic" : floatTypeToString(wireType);
     std::printf("[pp-comm] role=%s node=%u pp_float_type=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu "
                 "send_calls=%llu send_wire_bytes=%llu recv_calls=%llu recv_wire_bytes=%llu\n",
         role == nullptr ? "unknown" : role,
         (unsigned)nodeIndex,
-        floatTypeToString(wireType),
+        wireName,
         dim > 0u ? (size_t)getBytes(wireType, dim) : (size_t)0u,
         dim > 0u ? (size_t)getBytes(F_32, dim) : (size_t)0u,
         stats.sendCalls,
@@ -488,6 +514,9 @@ static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &exe
         stats.recvCalls,
         stats.recvWireBytes);
     std::fflush(stdout);
+    // [pp-dynamic-summary]: how the link behaved and how much of it the Q80
+    // format bought. Printed by every node that took part in the decision.
+    if (network != nullptr) network->printPpDynamicSummary(role, nodeIndex);
     executor.logPpPerf();
 }
 
@@ -948,6 +977,7 @@ static void writeBootstrapPacket(NnNetwork *network, NnUint socketIndex, const A
     p.kvFloatType = (NnUint)args->kvFloatType;
     p.shadowKvType = (NnUint)args->shadowKvType;
     p.ppFloatType = (NnUint)args->ppFloatType;
+    p.ppDynamicMode = args->ppDynamicMode ? 1u : 0u;
     p.modelPathLen = 0u;
     p.ratiosLen = 0u;
     p.primarySkipLayersLen = 0u;
@@ -1192,6 +1222,7 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
     args.shadowKvTypeExplicit = false;
     args.ppFloatType = F_32;
     args.ppFloatTypeExplicit = false;
+    args.ppDynamicMode = false;
     if (const char *kvEnv = std::getenv("EDGEVISOR_KV_FLOAT_TYPE")) {
         if (kvEnv[0] != '\0') {
             args.kvFloatType = parseKvFloatTypeValue(kvEnv, false);
@@ -1206,7 +1237,7 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
     }
     if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
         if (ppEnv[0] != '\0') {
-            args.ppFloatType = parsePpFloatTypeValue(ppEnv);
+            parsePpFloatTypeConfig(ppEnv, &args.ppFloatType, &args.ppDynamicMode);
             args.ppFloatTypeExplicit = true;
         }
     }
@@ -1607,7 +1638,7 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
             args.shadowKvType = parseKvFloatTypeValue(value, true);
             args.shadowKvTypeExplicit = true;
         } else if (std::strcmp(name, "--pp-float-type") == 0) {
-            args.ppFloatType = parsePpFloatTypeValue(value);
+            parsePpFloatTypeConfig(value, &args.ppFloatType, &args.ppDynamicMode);
             args.ppFloatTypeExplicit = true;
         } else if (std::strcmp(name, "--pointer-swizzling-mode") == 0) {
             args.pointerSwizzlingModeStr = value;
@@ -2574,6 +2605,7 @@ static WarmupCandidateResult probeWarmupCandidate(
         }
         std::vector<NnExecutorDevice> devices = resolveDevices(args, &net.netConfig, rootNodeConfig, &execution, planPtr.get());
         NnExecutor executor(&net.netConfig, rootNodeConfig, &devices, &execution, synchronizer.get(), true);
+        enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "root", 0u);
 
         if (uneven) {
             NnLocalWeightLoader localLoader(&executor, 0);
@@ -8331,6 +8363,11 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     // weight model still ships FP32 activations.
     if (args->ppFloatTypeExplicit) header.ppFloatType = args->ppFloatType;
     else args->ppFloatType = header.ppFloatType;
+    // The dynamic flag rides with the precision: a run that asked for dynamic
+    // has F_Q80 here (so X_PP exists) and the bootstrap/env round-trip keeps
+    // the flag, so the flag and the pipe can never disagree.
+    if (args->ppFloatTypeExplicit) header.ppDynamicMode = args->ppDynamicMode;
+    else args->ppDynamicMode = header.ppDynamicMode;
     g_runtimePrimaryKvType = header.kvFloatType;
     g_runtimeShadowKvType = header.shadowKvType;
     if (header.kvFloatType != F_32 || header.shadowKvType != F_32) {
@@ -8340,7 +8377,17 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     }
     // PP activation precision. Printed whenever the run has a pipeline (so the
     // byte counts are meaningful) or the wire format is not plain FP32.
-    if (header.ppFloatType != F_32 || nNodes > 1u) {
+    if (header.ppDynamicMode) {
+        const NnSize q80BytesPerTok = getBytes(F_Q80, header.dim);
+        const NnSize fp32BytesPerTok = getBytes(F_32, header.dim);
+        std::printf("💡 [pp-precision] activation=dynamic(f32<->q80) wire_bytes_per_tok=%zu..%zu "
+                    "fp32_bytes_per_tok=%zu ratio=%.4f..1.0000\n",
+            (size_t)q80BytesPerTok,
+            (size_t)fp32BytesPerTok,
+            (size_t)fp32BytesPerTok,
+            fp32BytesPerTok > 0u ? (double)q80BytesPerTok / (double)fp32BytesPerTok : 0.0);
+        std::fflush(stdout);
+    } else if (header.ppFloatType != F_32 || nNodes > 1u) {
         const NnSize wireBytesPerTok = getBytes(header.ppFloatType, header.dim);
         const NnSize fp32BytesPerTok = getBytes(F_32, header.dim);
         std::printf("💡 [pp-precision] activation=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu ratio=%.4f\n",
@@ -8550,6 +8597,7 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     g_kvFreeBytesBeforeAlloc = profileDeviceFreeBytes();
     std::vector<NnExecutorDevice> devices = resolveDevices(args, &net.netConfig, rootNodeConfig, &execution, planPtr.get());
     NnExecutor executor(&net.netConfig, rootNodeConfig, &devices, &execution, synchronizer.get(), profileEnabled);
+    enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "root", 0u);
     FailoverExecGuard failoverExecGuard(&executor);
     {
         const unsigned long long freeAfter = profileDeviceFreeBytes();
@@ -9489,7 +9537,8 @@ void runWorkerApp(AppCliArgs *args) {
         // loads must agree on the KV precision.
         const NnFloatType bootKvFloatType = boot.kvFloatType == (NnUint)F_32 || boot.kvFloatType == (NnUint)F_Q4_KV
             ? (NnFloatType)boot.kvFloatType : F_32;
-        const NnFloatType bootShadowKvType = boot.shadowKvType == (NnUint)F_32 || boot.shadowKvType == (NnUint)F_Q2_KV
+        const NnFloatType bootShadowKvType = boot.shadowKvType == (NnUint)F_32 || boot.shadowKvType == (NnUint)F_Q4_KV ||
+                boot.shadowKvType == (NnUint)F_Q2_KV
             ? (NnFloatType)boot.shadowKvType : F_32;
         args->kvFloatType = bootKvFloatType;
         args->shadowKvType = bootShadowKvType;
@@ -9498,18 +9547,22 @@ void runWorkerApp(AppCliArgs *args) {
         if (bootKvFloatType == F_32) unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
         else setenv("EDGEVISOR_KV_FLOAT_TYPE", bootKvFloatType == F_Q4_KV ? "q4" : "f32", 1);
         if (bootShadowKvType == F_32) unsetenv("EDGEVISOR_SHADOW_KV_TYPE");
-        else setenv("EDGEVISOR_SHADOW_KV_TYPE", bootShadowKvType == F_Q2_KV ? "q2" : "f32", 1);
+        else setenv("EDGEVISOR_SHADOW_KV_TYPE", bootShadowKvType == F_Q2_KV ? "q2" : "q4", 1);
         g_runtimePrimaryKvType = bootKvFloatType;
         g_runtimeShadowKvType = bootShadowKvType;
         // PP activation precision travels with the graph, so the worker's
         // header loads (plan sizing, temp net, final net) all agree with the
         // root. Only f32/q80 are valid here; anything else falls back to FP32,
-        // which is the pre-Q80 behaviour.
+        // which is the pre-Q80 behaviour. A dynamic run is F_Q80 *plus* the
+        // flag, and its workers re-read the two-cast graph from
+        // EDGEVISOR_PP_FLOAT_TYPE=dynamic.
         const NnFloatType bootPpFloatType = boot.ppFloatType == (NnUint)F_Q80 ? F_Q80 : F_32;
+        const bool bootPpDynamicMode = boot.ppDynamicMode != 0u && boot.ppFloatType == (NnUint)F_Q80;
         args->ppFloatType = bootPpFloatType;
-        args->ppFloatTypeExplicit = bootPpFloatType != F_32;
+        args->ppDynamicMode = bootPpDynamicMode;
+        args->ppFloatTypeExplicit = bootPpFloatType != F_32 || bootPpDynamicMode;
         if (bootPpFloatType == F_32) unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
-        else setenv("EDGEVISOR_PP_FLOAT_TYPE", "q80", 1);
+        else setenv("EDGEVISOR_PP_FLOAT_TYPE", bootPpDynamicMode ? "dynamic" : "q80", 1);
         const bool bootBenchmarkEnabled = boot.benchmarkEnabled != 0u;
         const bool bootEnablePlanBarrier = boot.enablePlanBarrier != 0u;
         const bool bootEnableStageFullWeights = boot.enableStageFullWeights != 0u;
@@ -9631,6 +9684,7 @@ void runWorkerApp(AppCliArgs *args) {
         // Worker CLI --benchmark is no longer required.
         const bool profileEnabled = bootBenchmarkEnabled;
         NnExecutor executor(&netConfig, &nodeConfig, &devices, &execution, &synchronizer, profileEnabled);
+        enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "worker", nodeConfig.nodeIndex);
         FailoverExecGuard failoverExecGuard(&executor);
         {
             const unsigned long long freeAfter = profileDeviceFreeBytes();
