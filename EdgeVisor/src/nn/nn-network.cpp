@@ -2735,9 +2735,86 @@ void NnNetwork::initPpDynamicConfig() {
     ppSendWireMode_ = (initMode != nullptr && (std::strcmp(initMode, "q80") == 0 || std::strcmp(initMode, "q8") == 0)) ? 1u : 0u;
     lastRecvPpWireMode_ = ppSendWireMode_;
 
+    initPpSimLinkConfig();
+    // A dynamic run may reach its first send before any sync has run, so make
+    // sure the schedule is loaded here too. Both inits are idempotent.
+    ppSimLinkConfigured_ = !ppSimLinkPos_.empty();
+}
+
+// The simulated link is a property of the wire, not of the controller: a static
+// f32 / q80 run has to be paced by the same schedule as a dynamic one, or a
+// bandwidth-drop experiment would compare three different links. Loaded lazily
+// on the first PP send, so a run with no schedule set pays one bool check.
+void NnNetwork::initPpSimLinkConfig() {
+    if (ppSimLinkConfigLoaded_) return;
+    ppSimLinkConfigLoaded_ = true;
     const char *sched = std::getenv("EDGEVISOR_PP_SIM_LINK_SCHEDULE");
     ppParseSimLinkSchedule(sched, &ppSimLinkPos_, &ppSimLinkMbps_);
     ppSimLinkConfigured_ = !ppSimLinkPos_.empty();
+}
+
+// The one write path for a PP activation, shared by the static f32 / q80 graph
+// and the dynamic one. Without a schedule this is exactly the old single
+// write(); with one it chunks the payload and sleeps so the transfer really
+// takes payloadBytes / rate seconds, which is how a bandwidth-drop experiment
+// runs without root tc. Throws NnPeerOfflineException on a dead socket, with
+// the same message sendToNode() uses.
+void NnNetwork::writePacedToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                                 NnSize nBytes, NnUint position) {
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    const int socketIndex = getSocketIndexForNode(targetNodeIndex, myNodeIndex);
+    if (socketIndex < 0) {
+        if (targetNodeIndex == myNodeIndex) return;
+        throw NnPeerOfflineException(targetNodeIndex, "Socket offline");
+    }
+    const double simMbps = ppSimLinkConfigured_
+        ? ppSimLinkRateFor(ppSimLinkPos_, ppSimLinkMbps_, position) : 0.0;
+    if (simMbps <= 0.0 || nBytes == 0u) {
+        write((NnUint)socketIndex, data, nBytes);
+        return;
+    }
+    // Pacing at `simMbps` is what models the link: the measured duration of the
+    // write is then a real bandwidth sample instead of the host's memcpy speed.
+    const NnByte *bytes = (const NnByte *)data;
+    const double bytesPerSec = simMbps * 1.0e6 / 8.0;
+    const NnSize chunkBytes = 4096u;
+    NnSize off = 0u;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (off < nBytes) {
+        const NnSize n = std::min<NnSize>(chunkBytes, nBytes - off);
+        write((NnUint)socketIndex, bytes + off, n);
+        off += n;
+        const double targetSec = (double)off / bytesPerSec;
+        const double elapsedSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (targetSec > elapsedSec) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(targetSec - elapsedSec));
+        }
+    }
+}
+
+// Static f32 / q80 PP handoff. Before EDGEVISOR_PP_SIM_LINK_SCHEDULE existed
+// this was sendToNode() and nothing else; a run without a schedule still takes
+// exactly that branch.
+void NnNetwork::sendPpStaticToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                                   NnSize size, NnUint position) {
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    if (!ppSimLinkConfigured_) {
+        sendToNode(targetNodeIndex, myNodeIndex, data, size);
+        return;
+    }
+    writePacedToNode(targetNodeIndex, myNodeIndex, data, size, position);
+#ifndef _WIN32
+    // sendToNode() makes this same call after a plain write. A paced write has
+    // just waited milliseconds, so the reset is even more likely to be visible:
+    // check it here rather than discovering it on the next token.
+    if (targetNodeIndex != myNodeIndex && peerLooksOffline(targetNodeIndex)) {
+        deactivateNode(targetNodeIndex, 0u);
+        if (ppResolveDeadNextHop(ppPlan_, myNodeIndex, targetNodeIndex)) return;
+        throw NnPeerOfflineException(targetNodeIndex,
+            "PP delivery is ambiguous after a buffered send; restart required");
+    }
+#endif
 }
 
 NnUint NnNetwork::decideNextPpSendMode(NnUint position) {
@@ -3715,7 +3792,11 @@ static void sendPpToNext(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer,
     // Keep the exact bytes the next hop received. A NEED answer replays them to
     // the stage after a dead peer, so the layer output is not recomputed here.
     network->saveLastPpActivation(buffer, nBytes);
-    network->sendToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex, buffer, nBytes);
+    // Same paced writer the dynamic path uses, so a static f32 / q80 handoff is
+    // throttled by EDGEVISOR_PP_SIM_LINK_SCHEDULE exactly like a dynamic one.
+    // With no schedule set this is the plain sendToNode() it always was.
+    network->sendPpStaticToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex,
+                                buffer, nBytes, network->getCurrentPosition());
     // Wire accounting: one call per token per boundary hop. Two relaxed atomic
     // adds after the write, so the decode path is unchanged in any measurable way.
     network->notePpSendWire(nBytes);
@@ -3761,45 +3842,18 @@ NnUint NnNetwork::sendPpDynamicToNode(NnUint targetNodeIndex, NnUint myNodeIndex
     }
 
     const auto startTime = std::chrono::steady_clock::now();
-    bool delivered = false;
-    // Rate the simulated link paced this write at, 0 when no schedule is set.
-    // Used as the bandwidth sample in place of the wall clock: the pacing is
-    // what models the link, and re-measuring it on a loopback test host only
+    // The rate the simulated link paced this write at, 0 when no schedule is
+    // set. Used as the bandwidth sample in place of the wall clock: the pacing
+    // is what models the link, and re-measuring it on a loopback test host only
     // adds scheduler noise (a 3 KB packet at 5 Gbps is far below the sleep
     // granularity). The trace still prints both numbers.
-    double simMbpsApplied = 0.0;
-#ifndef _WIN32
-    const double simMbps = ppSimLinkConfigured_
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    const double simMbpsApplied = ppSimLinkConfigured_
         ? ppSimLinkRateFor(ppSimLinkPos_, ppSimLinkMbps_, position) : 0.0;
-    if (socketIndex >= 0 && simMbps > 0.0) {
-        // Pacing the write at `simMbps` makes the measured duration a real
-        // bandwidth sample for this link, without needing root tc on the host.
-        const int fd = sockets[(NnUint)socketIndex];
-        const double bytesPerSec = simMbps * 1.0e6 / 8.0;
-        const NnSize chunkBytes = 4096u;
-        NnSize off = 0u;
-        const auto t0 = std::chrono::steady_clock::now();
-        while (off < packetBytes) {
-            const NnSize n = std::min<NnSize>(chunkBytes, packetBytes - off);
-            write((NnUint)socketIndex, packet.data() + off, n);
-            off += n;
-            const double targetSec = (double)off / bytesPerSec;
-            const double elapsedSec = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - t0).count();
-            if (targetSec > elapsedSec) {
-                std::this_thread::sleep_for(std::chrono::duration<double>(targetSec - elapsedSec));
-            }
-        }
-        (void)fd;
-        delivered = true;
-        simMbpsApplied = simMbps;
-    }
-#endif
-    if (!delivered) {
-        if (socketIndex >= 0) write((NnUint)socketIndex, packet.data(), packetBytes);
-    }
+    writePacedToNode(targetNodeIndex, myNodeIndex, packet.data(), packetBytes, position);
     const double elapsedUs = std::chrono::duration<double, std::micro>(
         std::chrono::steady_clock::now() - startTime).count();
+    (void)socketIndex;
 
     // The saved copy is the framed packet, so ppResolveDeadNextHop replays the
     // header with the payload it describes.

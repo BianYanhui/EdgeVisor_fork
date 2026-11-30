@@ -301,6 +301,9 @@ private:
     // that bandwidth, which lets a bandwidth-drop experiment run without root
     // tc.
     bool ppSimLinkConfigured_ = false;
+    // Set once the schedule env has been read, so a static run with no schedule
+    // costs one bool check per PP send and nothing else.
+    bool ppSimLinkConfigLoaded_ = false;
     std::vector<NnUint> ppSimLinkPos_;
     std::vector<double> ppSimLinkMbps_;
     // Live execution the transport resolves the two payload pipes from. Set by
@@ -308,6 +311,17 @@ private:
     // to trust the sync's own buffer (which names only one of the two pipes).
     NnNetExecution *ppDynamicExecution_ = nullptr;
     void initPpDynamicConfig();
+    // Loads EDGEVISOR_PP_SIM_LINK_SCHEDULE only. Kept separate from the full
+    // dynamic config so a static f32 / q80 run can pace its PP handoffs on the
+    // same simulated link without paying for the controller's thresholds or
+    // touching its state. One getenv on the first PP send, then a bool check.
+    void initPpSimLinkConfig();
+    // One write path for every PP activation mode. When the simulated link
+    // schedule names a rate for `position`, the payload is written in chunks
+    // paced at that rate, so a static f32 / q80 handoff and a dynamic one see
+    // exactly the same link. With no schedule set this is a single write().
+    void writePacedToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                          NnSize nBytes, NnUint position);
     // Resolves the two PP payload buffers for this token out of the live
     // execution and the pipe indices the synchronizer registered. Returns false
     // when the geometry is not known yet (a node with no PP hop, or the very
@@ -323,6 +337,12 @@ public:
         initPpDynamicConfig();
     }
     bool ppDynamicMode() const { return ppDynamicEnabled_; }
+    // Static f32 / q80 PP handoff. Identical to sendToNode() until
+    // EDGEVISOR_PP_SIM_LINK_SCHEDULE is set, at which point the write is paced
+    // on the same simulated link the dynamic controller uses. Kept on the class
+    // so the dead-peer handling stays one implementation.
+    void sendPpStaticToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                            NnSize size, NnUint position);
     bool ppDynamicPipesReady() const { return ppDynamicEnabled_ && ppDynamicReady_; }
     void setPpDynamicPipes(NnUint f32Pipe, NnUint q80Pipe, NnUint dim);
     void setPpDynamicExecution(NnNetExecution *execution) { ppDynamicExecution_ = execution; }
