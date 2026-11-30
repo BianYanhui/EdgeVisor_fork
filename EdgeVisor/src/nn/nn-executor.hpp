@@ -422,6 +422,16 @@ private:
     // The wire-mode latch shared with the transport. Only meaningful when
     // ppDynamicMode_ is true.
     mutable NnPpDynamicState ppDynamicState_;
+    // The (FP32, Q80) pipe pair of this node's dynamic PP hop. The builder
+    // splits the casts off from the syncs, so neither pipe is visible from one
+    // segment: the sender's pp_cast_out_f32 writes X and pp_cast_out writes
+    // X_PP, while the receiver's SYNC_PP_RECV names X_PP and pp_cast_in writes
+    // X. A dynamic send reads whichever one the wire kind selected and a
+    // dynamic receive fills whichever one the header selected, so both have to
+    // be published to the host before a send and invalidated after a receive.
+    // Both are (NnUint)-1 when this node has no dynamic PP hop.
+    NnUint ppF32Pipe_;
+    NnUint ppQ80Pipe_;
     NnBubbleShadowStats runBubbleShadowRedundantInternal(NnUint budgetUs, bool allowWhileRunning);
     NnBubbleShadowStats runBubbleShadowRedundantChunk(NnUint budgetUs, bool allowWhileRunning);
     bool isRedundantLayerActive(NnUint layerIndex) const;
@@ -530,6 +540,16 @@ public:
     // True when this node's graph carries a PP handoff, which is what makes a
     // [pp-comm] line meaningful for it.
     bool hasPpHop() const { return hasPpHop_; }
+    // The (FP32, Q80) pipe pair of this node's dynamic PP hop. Returns false
+    // for a static graph or a node with no PP hop. Used by the executor to
+    // publish both pipes before a dynamic send and to invalidate both after a
+    // dynamic receive.
+    bool getPpWirePipes(NnUint *f32Pipe, NnUint *q80Pipe) const {
+        if (!ppDynamicMode_ || ppF32Pipe_ == (NnUint)-1 || ppQ80Pipe_ == (NnUint)-1) return false;
+        if (f32Pipe != nullptr) *f32Pipe = ppF32Pipe_;
+        if (q80Pipe != nullptr) *q80Pipe = ppQ80Pipe_;
+        return true;
+    }
     // True when the graph was built with --pp-float-type dynamic: both PP casts
     // exist and the wire kind is chosen per token at runtime.
     bool ppDynamicMode() const { return ppDynamicMode_; }

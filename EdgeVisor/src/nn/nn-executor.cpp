@@ -761,6 +761,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     , ppWireFloatType_(F_32)
     , hasPpHop_(false)
     , ppDynamicMode_(false)
+    , ppF32Pipe_((NnUint)-1)
+    , ppQ80Pipe_((NnUint)-1)
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
         throw std::invalid_argument("Shadow KV requires one executor thread");
@@ -843,6 +845,33 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     // executor's owner through setPpDynamicMode() instead.
     for (NnUint s = 0; s < nodeConfig->nSegments && !ppDynamicMode_; ++s) {
         if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_out_f32")) ppDynamicMode_ = true;
+    }
+
+    // Resolve the two pipes the dynamic hop can use. On a sender they are the
+    // outputs of the two casts; on a receiver they are the recv sync's pipe and
+    // the dequantize target. Both sides of a hop are needed at runtime because
+    // the wire kind is only known per token.
+    ppF32Pipe_ = (NnUint)-1;
+    ppQ80Pipe_ = (NnUint)-1;
+    if (ppDynamicMode_) {
+        for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+            const NnSegmentConfig &seg = nodeConfig->segments[s];
+            if (seg.syncs != nullptr) {
+                for (NnUint i = 0; i < seg.nSyncs; ++i) {
+                    if (seg.syncs[i].syncType == SYNC_PP_RECV) ppQ80Pipe_ = seg.syncs[i].pipeIndex;
+                }
+            }
+            for (NnUint i = 0; seg.ops != nullptr && i < seg.nOps; ++i) {
+                const NnOpConfig &op = seg.ops[i];
+                if (op.name == nullptr || op.output.source != SRC_PIPE) continue;
+                if (std::strcmp(op.name, "pp_cast_out_f32") == 0 ||
+                    std::strcmp(op.name, "pp_cast_in") == 0) {
+                    ppF32Pipe_ = op.output.pointerIndex;
+                } else if (std::strcmp(op.name, "pp_cast_out") == 0) {
+                    ppQ80Pipe_ = op.output.pointerIndex;
+                }
+            }
+        }
     }
 
     segmentEnabled.reset(new std::atomic_uint8_t[nodeConfig->nSegments]);
@@ -1190,6 +1219,31 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
         }
     } else if (step->type == STEP_SYNC_NODES) {
         NnExecutor *executor = context->executor;
+        // --pp-float-type dynamic keeps each PP cast in its own one-op segment
+        // and the syncs in sync-only segments, so the residency path's own
+        // publish (which covers pipes written by the segment it just forwarded)
+        // never hands these to the host. The syncs read them from
+        // execution->pipes[], so publish them here. syncPipeToHost() is a no-op
+        // unless the device really holds newer bytes, and the whole block is
+        // gated on dynamic mode, so a static run is untouched.
+        if (context->ppDynamic != nullptr && context->residencyDevice != nullptr &&
+            context->ppDynamic->active.load(std::memory_order_relaxed) != 0u &&
+            thread != nullptr && thread->threadIndex == 0u && context->nodeConfig != nullptr &&
+            step->segmentIndex < context->nSegments) {
+            const NnSegmentConfig &dynSeg = context->nodeConfig->segments[step->segmentIndex];
+            for (NnUint i = 0; dynSeg.syncs != nullptr && i < dynSeg.nSyncs; ++i) {
+                context->residencyDevice->syncPipeToHost(dynSeg.syncs[i].pipeIndex, context->batchSize);
+                if (dynSeg.syncs[i].syncType != SYNC_PP_SEND || context->executor == nullptr) continue;
+                // pp_send names only X, but the wire kind (latched after the
+                // cast ran) may ship X_PP instead.
+                NnUint f32Pipe = (NnUint)-1;
+                NnUint q80Pipe = (NnUint)-1;
+                if (context->executor->getPpWirePipes(&f32Pipe, &q80Pipe)) {
+                    context->residencyDevice->syncPipeToHost(f32Pipe, context->batchSize);
+                    context->residencyDevice->syncPipeToHost(q80Pipe, context->batchSize);
+                }
+            }
+        }
         // The PP root-wait bubble is a sync-only step where this node has no
         // local compute left to do: everything it needs is on the wire. That is
         // the one place the shadow KV pass can run concurrently with the wait
@@ -1279,6 +1333,20 @@ static void invalidatePipesAfterSync(NnExecutorContext *context, NnUint segmentI
         const NnSyncConfig &sync = seg.syncs[i];
         if (!syncWritesHostPipe(sync.syncType, context->residencyStage)) continue;
         context->residencyDevice->invalidatePipeOnDevice(sync.pipeIndex);
+        // A dynamic PP receive writes whichever pipe the framing header
+        // selected: the Q80 wire pipe (sync.pipeIndex) or the FP32 X pipe that
+        // pp_cast_in dequantizes into. The sync only names the first, so the
+        // device would otherwise keep a stale X resident for a token whose
+        // pp_cast_in was gated off and hand the kernels the previous token's
+        // activation.
+        if (sync.syncType == SYNC_PP_RECV && context->executor != nullptr && context->ppDynamic != nullptr) {
+            NnUint f32Pipe = (NnUint)-1;
+            NnUint q80Pipe = (NnUint)-1;
+            if (context->executor->getPpWirePipes(&f32Pipe, &q80Pipe)) {
+                context->residencyDevice->invalidatePipeOnDevice(f32Pipe);
+                context->residencyDevice->invalidatePipeOnDevice(q80Pipe);
+            }
+        }
     }
 }
 
