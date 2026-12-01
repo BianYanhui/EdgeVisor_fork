@@ -1,0 +1,5 @@
+group,primary_kv_type,shadow_kv_type,seq_len,shadow_depth,sweep,repeats,ok_repeats,status,ttft_with_load_ms_median,ttft_with_load_ms_min,ttft_with_load_ms_max,ttft_prefill_ms_median,tpot_median_ms_median,tpot_median_ms_min,tpot_median_ms_max,p95_itl_ms_median,p95_itl_ms_min,p95_itl_ms_max,max_itl_ms_median,decode_tok_s_median,kv_total_mb_median,kv_shadow_mb_median,compression_ratio_median,rog_vram_mb_median,nano2_rss_mb_median,nano1_rss_mb_median,bubble_count_median
+G0,f32,f32,512,2,context,1,1,ok,16438.8,16438.8,16438.8,16366.7,95.2,95.2,95.2,107.72,107.72,107.72,107.82,10.999,176.0,64.0,1.0,1105.0,216.5,930.9,24.0
+G1,f32,q2,512,2,context,1,1,ok,16616.5,16616.5,16616.5,16544.3,88.78,88.78,88.78,96.72,96.72,96.72,109.07,11.527,120.001,8.001,0.682,1099.0,233.9,933.6,24.0
+G2,q4,f32,512,2,context,1,1,ok,17249.7,17249.7,17249.7,17133.1,178.15,178.15,178.15,224.66,224.66,224.66,226.41,5.954,85.002,64.0,0.483,1080.0,176.5,887.5,24.0
+G3,q4,q2,512,2,context,1,1,ok,17330.1,17330.1,17330.1,17213.7,151.25,151.25,151.25,186.77,186.77,186.77,187.66,6.263,29.003,8.001,0.165,1073.0,176.5,873.7,24.0

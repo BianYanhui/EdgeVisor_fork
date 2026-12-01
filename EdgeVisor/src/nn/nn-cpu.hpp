@@ -37,6 +37,12 @@ public:
     NnUint getBufferCount() const { return nBuffers; }
     NnUint getPipeCount() const { return netConfig ? netConfig->nPipes : 0u; }
 
+    // Mixed-precision KV cache conversion: reallocate the (K, V) buffer pair to
+    // the new element types/sizes, converting existing contents in place
+    // (Q2 -> Q4 re-packing, quant -> F32 promotion, F32 -> quant demotion).
+    // Returns false when the requested conversion is not supported.
+    bool convertKvBufferPair(NnUint kBufferIndex, NnUint vBufferIndex, const NnSize3D &newKSize, const NnSize3D &newVSize, NnUint kvWidth, NnUint kvSlotCount, NnUint filledThrough) override;
+
     // Online TP repartition (CPU-only): update the plan used by resolvePointer.
     void setPartitionPlan(const NnUnevenPartitionPlan *newPlan);
     const NnUnevenPartitionPlan *getPartitionPlan() const { return partitionPlan; }
@@ -84,6 +90,7 @@ public:
             }
         }
     ~NnCpuDeviceSegment() override;
+    NnDevice *getDevice() const override { return device; }
     void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) override;
     void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void setPartitionPlan(const NnUnevenPartitionPlan *plan) override;

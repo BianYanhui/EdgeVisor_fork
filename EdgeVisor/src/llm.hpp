@@ -75,6 +75,24 @@ typedef struct {
 
     NnFloatType weightType;
     NnFloatType syncType;
+    // Mixed-precision KV. `kvFloatType` is the precision of the primary K/V
+    // caches every layer runs on; `shadowKvType` is the precision of the
+    // redundant boundary copies a takeover can promote. Both default to F_32,
+    // which reproduces the pre-mixed-precision graph byte for byte.
+    NnFloatType kvFloatType;
+    NnFloatType shadowKvType;
+    // Precision of the PP activation put on the wire between stages. Only the
+    // X payload crossing a stage boundary changes; every in-stage activation,
+    // the KV caches, the logits and the TP sync buffers keep their own types.
+    // F_32 (the default) reproduces the pre-Q80 graph byte for byte.
+    NnFloatType ppFloatType;
+    // Real-time bandwidth-adaptive PP activation (--pp-float-type dynamic).
+    // When set, the graph carries both PP casts (pp_cast_out -> X_PP at F_Q80
+    // and pp_cast_out_f32 -> X at F_32) and the transport picks one per token
+    // from the measured link bandwidth. ppFloatType stays F_Q80 so X_PP is
+    // allocated and the 32-alignment guard applies; a static f32/q80 run keeps
+    // this false and reproduces the byte-for-byte static framing.
+    bool ppDynamicMode;
 } LlmHeader;
 
 enum RuntimeLayerRole : NnByte {
@@ -123,6 +141,11 @@ typedef struct {
     NnUint logitsPipeIndex;
     NnUint zqPipeIndex;
     NnUint planPipeIndex;
+    // Pipe the PP activation travels in. Identical to xPipeIndex when the
+    // activation stays F_32 (zero extra memory, zero extra ops); a dedicated
+    // Q80 pipe when h->ppFloatType is F_Q80. Only the stage-boundary send /
+    // receive touches it -- in-stage activations keep using xPipeIndex at F_32.
+    NnUint ppWirePipeIndex;
     // Optional: side-effect KV-cache aggregation (post-attention).
     // When enabled, each node all-gathers per-node KV cache slices into these pipes.
     // These pipes are not used by any compute ops.
@@ -183,6 +206,39 @@ typedef struct {
 
 
 LlmHeader loadLlmHeader(const char* path, const unsigned int maxSeqLen, NnFloatType syncType);
+
+// --kv-float-type / --shadow-kv-type value parsing. `shadow` selects the Q2
+// alias set: a primary cache promotes *to* Q4/F32, a shadow cache demotes to
+// Q2. Throws std::runtime_error on an unknown or inapplicable value.
+NnFloatType parseKvFloatTypeValue(const char *text, bool shadow);
+
+// --pp-float-type / EDGEVISOR_PP_FLOAT_TYPE value parsing. Only the PP
+// activation wire format is selectable here: "f32" keeps today's FP32 handoff
+// and "q80" quantizes the activation crossing a stage boundary. Throws
+// std::runtime_error on anything else.
+NnFloatType parsePpFloatTypeValue(const char *text);
+
+// Same parser, plus the "dynamic" / "auto" form that asks for real-time
+// bandwidth-adaptive framing. `outType` is F_Q80 for dynamic too (so X_PP is
+// allocated and dim % 32 is checked) and `outDynamic` says which of the two it
+// was. `outDynamic` may be null. Throws std::runtime_error on anything else.
+NnFloatType parsePpFloatTypeConfig(const char *text, NnFloatType *outType, bool *outDynamic);
+
+// Sizes one K/V cache pair for `kvType` over `kvSlotCount` request slots.
+// F_32 keeps the plain (seqLen * slots, width) element layout; the KIVI types
+// use nn-core's per-slot K byte layout and V's blocked row layout. The strides
+// are what OP_SHIFT needs: quantized K counts bytes per slot, quantized V
+// counts token rows per slot.
+void makeKvCacheSizes(
+    NnFloatType kvType,
+    NnUint kvSlotCount,
+    NnUint seqLen,
+    NnUint kvWidth,
+    NnSize3D *outKSize,
+    NnSize3D *outVSize,
+    NnUint *outKSlotStride,
+    NnUint *outVSlotStride);
+
 void printLlmHeader(LlmHeader *header);
 LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches);
 LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiveSeqs);

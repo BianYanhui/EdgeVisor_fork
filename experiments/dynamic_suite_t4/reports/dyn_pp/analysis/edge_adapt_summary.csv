@@ -1,0 +1,7 @@
+model,arm,n_repeats,tpot_a_ms,tpot_b_ms,tpot_c_ms,tpot_ratio_b_over_a,tpot_recovery_c_over_a,f32_sends,q80_sends,down_switches,up_switches,first_down_pos,greedy_text_match,greedy_text_match_all
+llama3.2-3b,f32,2,81.4025,112.2700,114.0450,1.3790,1.4010,0,0,0,0,,1,1
+llama3.2-3b,dynamic,2,83.7150,99.6850,111.1500,1.1915,1.3315,144,76,4,4,144,1,1
+llama3.2-3b,q80,2,79.4475,90.2125,97.8450,1.1370,1.2320,0,0,0,0,,0,0
+qwen3-8b,f32,2,165.2225,237.2375,228.8850,1.4355,1.3850,0,0,0,0,,1,1
+qwen3-8b,dynamic,2,172.5275,226.2150,231.0300,1.3110,1.3390,144,76,4,4,144,1,1
+qwen3-8b,q80,2,173.4775,224.6700,226.9550,1.2975,1.3130,0,0,0,0,,0,0

@@ -5,6 +5,7 @@
 #include <vector>
 #include <string>
 #include <atomic>
+#include <unordered_map>
 #include "nn-executor.hpp"
 #include "nn-cpu-ops.hpp"
 
@@ -92,8 +93,15 @@ public:
     std::vector<std::unique_ptr<NnVulkanBuffer>> pipes;
     std::vector<std::unique_ptr<NnVulkanBuffer>> buffers;
     std::vector<std::unique_ptr<NnVulkanBuffer>> internalBuffers;
+    // Buffers replaced by the previous convertKvBufferPair() call. Every segment
+    // rebuilt its descriptor sets before this point (the executor refreshes
+    // after each conversion), so they are safe to release now.
+    std::vector<std::unique_ptr<NnVulkanBuffer>> retiredBuffers;
     NnVulkanDeviceData(NnVulkanBufferFactory *bufferFactory, NnNetConfig *netConfig, NnNodeConfig *nodeConfig);
     ~NnVulkanDeviceData();
+
+    // Releases buffers parked by an earlier convertKvBufferPair().
+    void reclaimRetiredBuffers();
 
     NnSize3D resolveBufferSize(NnPointerConfig *config);
     NnVulkanBuffer *resolvePointerVulkanBuffer(NnPointerConfig *config);
@@ -119,6 +127,11 @@ private:
     const NnUnevenPartitionPlan *partitionPlan;
     std::atomic_uint planEpoch{0u};
     std::atomic_uint lastPlanCmdSeqEmitted{0u};
+    // Host mirror of each quantized K slot's seal cursor, keyed by
+    // (bufferIndex << 32) | slotId. Freshly allocated device memory is not
+    // defined, so the cursor is tracked here from zero instead of being read
+    // back from the slot's meta header.
+    std::unordered_map<unsigned long long, NnUint> kvKSealedThrough;
 public:
     NnVulkanDeviceData data;
     NnVulkanDevice(NnUint gpuIndex, NnNetConfig *netConfig, NnNodeConfig *nodeConfig, NnNetExecution *netExecution, const NnUnevenPartitionPlan *partitionPlan = nullptr);
@@ -127,11 +140,28 @@ public:
     NnDeviceSegment *createSegment(NnUint segmentIndex) override;
     void setPartitionPlan(const NnUnevenPartitionPlan *plan);
     const NnUnevenPartitionPlan *getPartitionPlan() const { return partitionPlan; }
+    NnUint getKvKSealedThrough(NnUint bufferIndex, NnUint slotId) const;
+    void setKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint sealedThrough);
     unsigned int getPlanEpoch() const { return planEpoch.load(std::memory_order_acquire); }
     void setPlanEpoch(unsigned int e) { planEpoch.store(e, std::memory_order_release); }
     unsigned int getLastPlanCmdSeqEmitted() const { return lastPlanCmdSeqEmitted.load(std::memory_order_acquire); }
     void setLastPlanCmdSeqEmitted(unsigned int s) { lastPlanCmdSeqEmitted.store(s, std::memory_order_release); }
     NnUint getNodeIndex() const { return nodeConfig ? nodeConfig->nodeIndex : 0u; }
+    // Telemetry hook: blocks until the compute queue is idle, so an op bracketed
+    // by two calls measures GPU work rather than just its command-buffer submit.
+    // Only used by the [pp-perf] path, which is off unless asked for.
+    void synchronize() override;
+    // A Vulkan segment also runs every op from the op-0 forward() call (higher
+    // indexes return immediately), so the executor must not gate away op 0.
+    bool executesWholeSegmentPerForward() const override { return true; }
+    bool convertKvBufferPair(
+        NnUint kBufferIndex,
+        NnUint vBufferIndex,
+        const NnSize3D &newKSize,
+        const NnSize3D &newVSize,
+        NnUint kvWidth,
+        NnUint kvSlotCount,
+        NnUint filledThrough) override;
 };
 
 class NnVulkanDeviceSegmentData {
@@ -141,10 +171,16 @@ private:
     std::vector<NnUint> weightBufferIndex;
     std::vector<NnUint> configBufferIndex;
 public:
+    // Per-batch K seal cursor (tokens already folded into the group image) used
+    // by the quantized shift shaders. The host replays the same rule the shader
+    // applies, which keeps every workgroup consistent without a cross-workgroup
+    // read of the group image it is writing.
+    std::vector<NnUint> kvCursorBufferIndex;
     NnVulkanDeviceSegmentData(NnVulkanBufferFactory *bufferFactory, NnVulkanDeviceData *data, NnSegmentConfig *segmentConfig, NnUint nBatches);
     NnVulkanBuffer *resolveOpBatchInfoVulkanBuffer(NnUint opIndex);
     NnVulkanBuffer *resolveOpWeightVulkanBuffer(NnUint opIndex);
     NnVulkanBuffer *resolveOpConfigVulkanBuffer(NnUint opIndex);
+    NnVulkanBuffer *resolveOpKvCursorVulkanBuffer(NnUint opIndex);
 };
 
 enum NnOpBufferAccessType {
@@ -168,6 +204,7 @@ private:
     NnSegmentConfig *segmentConfig;
     NnNetExecution *netExecution;
     NnVulkanDevice *ownerDevice;
+    NnVulkanBufferFactory *bufferFactory;
     std::unique_ptr<NnVulkanDeviceSegmentData> segmentData;
 
     std::vector<vk::ShaderModule> shaderModules;
@@ -182,12 +219,23 @@ private:
     vk::PipelineCache pipelineCache;
     vk::CommandBuffer commandBuffer;
     std::vector<std::vector<NnVulkanBuffer *>> buffersToSync;
+    // Bound buffer handles / quant types the current pipeline set was built
+    // from; a change forces a resource rebuild in refreshPointers().
+    std::vector<NnFloatType> opInputTypes;
+    std::vector<NnFloatType> opOutputTypes;
+    std::vector<std::vector<NnVulkanBuffer *>> opBoundBuffers;
+    bool computeResourcesReady;
     NnUint lastBatchSize;
     bool commandBufferDirty;
     std::atomic_uint planEpochReady{0u};
+
+    void initComputeResources(NnVulkanBufferFactory *bufferFactory);
+    void destroyComputeResources();
+    bool computeResourceSignatureChanged() const;
 public:
     NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulkanContext *context, NnVulkanStagingCopier *copier, NnVulkanBufferFactory *bufferFactory, NnVulkanDeviceData *data, NnNetConfig *netConfig, NnUint segmentIndex, NnSegmentConfig *segmentConfig, NnNetExecution *netExecution);
     ~NnVulkanDeviceSegment() override;
+    NnDevice *getDevice() const override { return ownerDevice; }
     void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) override;
     void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void setPartitionPlan(const NnUnevenPartitionPlan *plan) override;

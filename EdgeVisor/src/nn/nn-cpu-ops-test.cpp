@@ -738,6 +738,469 @@ void testTopk() {
     printPassed("testTopk");
 }
 
+// ======================================================================================
+// KIVI-style quantized KV cache ops (OP_SHIFT Q4/Q2 + OP_MULTIHEAD_ATT Q4/Q2)
+// ======================================================================================
+
+namespace {
+
+const NnUint KV_TEST_KV_WIDTH = 64u;
+const NnUint KV_TEST_SEQ_LEN = 70u; // spans 3 sealed groups (0..31, 32..63, 64..69)
+const NnUint KV_TEST_HEAD_DIM = 32u;
+const NnUint KV_TEST_N_HEADS = 4u;
+const NnUint KV_TEST_N_KV_HEADS = 2u;
+
+float kvTestValue(NnUint pos, NnUint c, NnUint salt) {
+    std::uint32_t x = 2166136261u ^ salt ^ (pos * 2654435761u) ^ (c * 40503u);
+    x ^= x >> 13;
+    x *= 1274126177u;
+    x ^= x >> 16;
+    return ((float)(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+}
+
+NnSize kvTestKPerSlotBytes(NnFloatType kvType, NnUint seqLen, NnUint kvWidth) {
+    return kvCacheKMetaBytes() +
+        kvCacheKSlotBytes(kvType, seqLen, kvWidth) +
+        kvCacheKResidualBytes(kvWidth);
+}
+
+// Feeds every position 0..seqLen-1 of a token stream through one quantized
+// OP_SHIFT (K role) and verifies the sealed groups plus the FP32 residual
+// window, then replays positions 30/31 (rollback path) with fresh values.
+void testShiftQuantKvK(NnFloatType kvType, float epsilon) {
+    const NnUint kvWidth = KV_TEST_KV_WIDTH;
+    const NnUint seqLen = KV_TEST_SEQ_LEN;
+    const NnSize perSlotBytes = kvTestKPerSlotBytes(kvType, seqLen, kvWidth);
+    std::vector<NnByte> kBuf(perSlotBytes, 0);
+
+    std::vector<std::vector<float>> rows(seqLen);
+    for (NnUint t = 0; t < seqLen; t++) {
+        rows[t].resize(kvWidth);
+        for (NnUint c = 0; c < kvWidth; c++)
+            rows[t][c] = kvTestValue(t, c, 11u);
+    }
+
+    NnShiftOpCodeConfig cfg{};
+    cfg.indexPipeIndex = 0u;
+    cfg.dstColStart = 0u;
+    cfg.dstRowStride = 0u;
+    cfg.dstColStartUnit = 0u;
+    cfg.slotPipeIndex = 1u;
+    cfg.kvSlotStride = (NnUint)perSlotBytes; // K: per-slot byte stride
+    cfg.kvRole = (NnUint)KV_ROLE_K;
+
+    float posPipe[1] = {0.0f};
+    float slotPipe[1] = {0.0f};
+    NnByte *pipes[2] = {(NnByte *)posPipe, (NnByte *)slotPipe};
+    NnPipeConfig pipeCfgs[2] = {};
+    pipeCfgs[0].name = (char *)"pos";
+    pipeCfgs[0].size = size2D(F_32, 1u, 1u);
+    pipeCfgs[1].name = (char *)"slot";
+    pipeCfgs[1].size = size2D(F_32, 1u, 1u);
+
+    std::vector<float> inputRow(kvWidth, 0.0f);
+    NnByte *inPtrs[1] = {(NnByte *)inputRow.data()};
+    NnByte *outPtrs[1] = {kBuf.data()};
+
+    NnCpuOpContext ctx{};
+    ctx.name = "test_shift_qkv_k";
+    ctx.opConfig = &cfg;
+    ctx.input = inPtrs;
+    ctx.output = outPtrs;
+    ctx.inputSize = size2D(F_32, 1u, kvWidth);
+    ctx.outputSize = size1D(kvType, (NnUint)kBuf.size());
+    ctx.pipes = pipes;
+    ctx.pipeConfigs = pipeCfgs;
+    ctx.nBatches = 1u;
+
+    NnCpuOpForward forward = (kvType == F_Q4_KV) ? shiftForward_F32_F32_Q4KV : shiftForward_F32_F32_Q2KV;
+    auto feed = [&](NnUint pos) {
+        posPipe[0] = (float)pos;
+        std::memcpy(inputRow.data(), rows[pos].data(), (size_t)kvWidth * sizeof(float));
+        forward(1u, 0u, 1u, &ctx);
+    };
+
+    for (NnUint pos = 0; pos < seqLen; pos++)
+        feed(pos);
+
+    const NnUint nGroups = (seqLen + KV_QUANT_GROUP_SIZE - 1u) / KV_QUANT_GROUP_SIZE;
+    NnByte *groupsBase = kBuf.data() + kvCacheKMetaBytes();
+    const NnSize groupBytes = kvCacheKGroupBytes(kvType, kvWidth);
+    float *residual = (float *)(groupsBase + (NnSize)nGroups * groupBytes);
+
+    std::uint32_t sealedThrough;
+    std::memcpy(&sealedThrough, kBuf.data(), sizeof(sealedThrough));
+    assert(sealedThrough == 2u * KV_QUANT_GROUP_SIZE); // groups 0/1 sealed, group 2 open
+
+    std::vector<float> row(kvWidth);
+    for (NnUint t = 0; t < 2u * KV_QUANT_GROUP_SIZE; t++) {
+        dequantizeKRowFromGroup(kvType, groupsBase + (NnSize)(t / KV_QUANT_GROUP_SIZE) * groupBytes, kvWidth, 0u, kvWidth, t % KV_QUANT_GROUP_SIZE, row.data());
+        nn_test::requireClose("shiftQuantK_sealed", row.data(), rows[t].data(), kvWidth, epsilon);
+    }
+    for (NnUint t = 2u * KV_QUANT_GROUP_SIZE; t < seqLen; t++)
+        nn_test::requireClose("shiftQuantK_residual", &residual[(NnSize)(t % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth], rows[t].data(), kvWidth, 1e-5f);
+
+    // Rollback / replay: re-run positions 30 and 31 with fresh values.
+    for (NnUint c = 0; c < kvWidth; c++) {
+        rows[30][c] = kvTestValue(30u, c, 77u);
+        rows[31][c] = kvTestValue(31u, c, 78u);
+    }
+    feed(30u);
+    std::memcpy(&sealedThrough, kBuf.data(), sizeof(sealedThrough));
+    assert(sealedThrough == 0u); // group 0 unsealed for the replay
+    feed(31u);
+    std::memcpy(&sealedThrough, kBuf.data(), sizeof(sealedThrough));
+    assert(sealedThrough == KV_QUANT_GROUP_SIZE); // group 0 re-sealed
+    for (NnUint t = 0; t < KV_QUANT_GROUP_SIZE; t++) {
+        dequantizeKRowFromGroup(kvType, groupsBase, kvWidth, 0u, kvWidth, t, row.data());
+        // rows 0..29 went through a quantize -> unseal round trip (2x epsilon)
+        nn_test::requireClose("shiftQuantK_replay", row.data(), rows[t].data(), kvWidth, 2.0f * epsilon);
+    }
+    // The residual is a rolling 32-row window: unsealing group 0 replaced the
+    // stale group-1 rows with group-0 data, so re-feed tokens 32..seqLen-1 and
+    // verify that the re-sealed group 1 and the open residual window match the
+    // token stream again.
+    for (NnUint pos = KV_QUANT_GROUP_SIZE; pos < seqLen; pos++)
+        feed(pos);
+    std::memcpy(&sealedThrough, kBuf.data(), sizeof(sealedThrough));
+    assert(sealedThrough == 2u * KV_QUANT_GROUP_SIZE);
+    for (NnUint t = KV_QUANT_GROUP_SIZE; t < 2u * KV_QUANT_GROUP_SIZE; t++) {
+        dequantizeKRowFromGroup(kvType, groupsBase + groupBytes, kvWidth, 0u, kvWidth, t % KV_QUANT_GROUP_SIZE, row.data());
+        nn_test::requireClose("shiftQuantK_reseal", row.data(), rows[t].data(), kvWidth, epsilon);
+    }
+    for (NnUint t = 2u * KV_QUANT_GROUP_SIZE; t < seqLen; t++)
+        nn_test::requireClose("shiftQuantK_residual_refed", &residual[(NnSize)(t % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth], rows[t].data(), kvWidth, 1e-5f);
+
+    printPassed(kvType == F_Q4_KV ? "shiftQuantQ4_KV_K" : "shiftQuantQ2_KV_K");
+}
+
+// Feeds a token stream through one quantized OP_SHIFT (V role) and verifies
+// the per-token blocked rows, including a rollback replay of positions 30/31.
+void testShiftQuantKvV(NnFloatType kvType, float epsilon) {
+    const NnUint kvWidth = KV_TEST_KV_WIDTH;
+    const NnUint seqLen = KV_TEST_SEQ_LEN;
+    const NnSize rowBytes = getBytes(kvType, kvWidth);
+    std::vector<NnByte> vBuf((NnSize)seqLen * rowBytes, 0);
+
+    std::vector<std::vector<float>> rows(seqLen);
+    for (NnUint t = 0; t < seqLen; t++) {
+        rows[t].resize(kvWidth);
+        for (NnUint c = 0; c < kvWidth; c++)
+            rows[t][c] = kvTestValue(t, c, 22u);
+    }
+
+    NnShiftOpCodeConfig cfg{};
+    cfg.indexPipeIndex = 0u;
+    cfg.dstColStart = 0u;
+    cfg.dstRowStride = 0u;
+    cfg.dstColStartUnit = 0u;
+    cfg.slotPipeIndex = 1u;
+    cfg.kvSlotStride = seqLen; // V: token rows per slot
+    cfg.kvRole = (NnUint)KV_ROLE_V;
+
+    float posPipe[1] = {0.0f};
+    float slotPipe[1] = {0.0f};
+    NnByte *pipes[2] = {(NnByte *)posPipe, (NnByte *)slotPipe};
+    NnPipeConfig pipeCfgs[2] = {};
+    pipeCfgs[0].name = (char *)"pos";
+    pipeCfgs[0].size = size2D(F_32, 1u, 1u);
+    pipeCfgs[1].name = (char *)"slot";
+    pipeCfgs[1].size = size2D(F_32, 1u, 1u);
+
+    std::vector<float> inputRow(kvWidth, 0.0f);
+    NnByte *inPtrs[1] = {(NnByte *)inputRow.data()};
+    NnByte *outPtrs[1] = {vBuf.data()};
+
+    NnCpuOpContext ctx{};
+    ctx.name = "test_shift_qkv_v";
+    ctx.opConfig = &cfg;
+    ctx.input = inPtrs;
+    ctx.output = outPtrs;
+    ctx.inputSize = size2D(F_32, 1u, kvWidth);
+    ctx.outputSize = size1D(kvType, seqLen * kvWidth); // executor PNTR_RAW view: element count
+    ctx.pipes = pipes;
+    ctx.pipeConfigs = pipeCfgs;
+    ctx.nBatches = 1u;
+
+    NnCpuOpForward forward = (kvType == F_Q4_KV) ? shiftForward_F32_F32_Q4KV : shiftForward_F32_F32_Q2KV;
+    auto feed = [&](NnUint pos) {
+        posPipe[0] = (float)pos;
+        std::memcpy(inputRow.data(), rows[pos].data(), (size_t)kvWidth * sizeof(float));
+        forward(1u, 0u, 1u, &ctx);
+    };
+
+    for (NnUint pos = 0; pos < seqLen; pos++)
+        feed(pos);
+
+    std::vector<float> row(kvWidth);
+    for (NnUint t = 0; t < seqLen; t++) {
+        if (kvType == F_Q4_KV)
+            dequantizeQ4KvVToF32((const NnBlockQ4Kv *)(vBuf.data() + (NnSize)t * rowBytes), row.data(), kvWidth, 1u, 0u);
+        else
+            dequantizeQ2KvVToF32((const NnBlockQ2Kv *)(vBuf.data() + (NnSize)t * rowBytes), row.data(), kvWidth, 1u, 0u);
+        nn_test::requireClose("shiftQuantV_row", row.data(), rows[t].data(), kvWidth, epsilon);
+    }
+
+    // Rollback / replay of positions 30/31 with fresh values.
+    for (NnUint c = 0; c < kvWidth; c++) {
+        rows[30][c] = kvTestValue(30u, c, 87u);
+        rows[31][c] = kvTestValue(31u, c, 88u);
+    }
+    feed(30u);
+    feed(31u);
+    for (NnUint t = 0; t < seqLen; t++) {
+        if (kvType == F_Q4_KV)
+            dequantizeQ4KvVToF32((const NnBlockQ4Kv *)(vBuf.data() + (NnSize)t * rowBytes), row.data(), kvWidth, 1u, 0u);
+        else
+            dequantizeQ2KvVToF32((const NnBlockQ2Kv *)(vBuf.data() + (NnSize)t * rowBytes), row.data(), kvWidth, 1u, 0u);
+        nn_test::requireClose("shiftQuantV_replay", row.data(), rows[t].data(), kvWidth, epsilon);
+    }
+
+    printPassed(kvType == F_Q4_KV ? "shiftQuantQ4_KV_V" : "shiftQuantQ2_KV_V");
+}
+
+// Reference attention computed straight from the FP32 token rows.
+void kvTestGoldenAtt(
+    const std::vector<std::vector<float>> &kRows,
+    const std::vector<std::vector<float>> &vRows,
+    const float *q,
+    NnUint pos,
+    NnUint qHeadStart,
+    NnUint nHeads0Local,
+    std::vector<float> &out) {
+    const NnUint headDim = KV_TEST_HEAD_DIM;
+    const NnUint kvMul = KV_TEST_N_HEADS / KV_TEST_N_KV_HEADS;
+    const float invRoot = 1.0f / sqrtf((float)headDim);
+    out.assign((NnSize)nHeads0Local * headDim, 0.0f);
+    for (NnUint h0 = 0; h0 < nHeads0Local; h0++) {
+        const NnUint globalHead = qHeadStart + h0;
+        const NnUint kvHead = globalHead / kvMul;
+        const float *qh = &q[globalHead * headDim];
+        float scores[KV_TEST_SEQ_LEN];
+        float maxv = 0.0f;
+        for (NnUint t = 0; t <= pos; t++) {
+            float dot = 0.0f;
+            for (NnUint c = 0; c < headDim; c++)
+                dot += qh[c] * kRows[t][kvHead * headDim + c];
+            scores[t] = dot * invRoot;
+            if (t == 0u || scores[t] > maxv) maxv = scores[t];
+        }
+        float sum = 0.0f;
+        for (NnUint t = 0; t <= pos; t++) {
+            scores[t] = expf(scores[t] - maxv);
+            sum += scores[t];
+        }
+        if (sum == 0.0f) sum = 0.000001f;
+        for (NnUint t = 0; t <= pos; t++)
+            scores[t] /= sum;
+        float *dst = &out[(NnSize)h0 * headDim];
+        for (NnUint t = 0; t <= pos; t++) {
+            const float w = scores[t];
+            for (NnUint c = 0; c < headDim; c++)
+                dst[c] += w * vRows[t][kvHead * headDim + c];
+        }
+    }
+}
+
+// Full quantized pipeline: OP_SHIFT (K + V) followed by OP_MULTIHEAD_ATT over
+// Q4/Q2 KV caches, verified against an FP32 reference across the 32-token seal
+// boundary and a rollback replay. Also runs a head-sliced (strided) variant.
+void testMultiHeadAttQuantKv(NnFloatType kvType, float epsilon) {
+    const NnUint headDim = KV_TEST_HEAD_DIM;
+    const NnUint kvWidth = KV_TEST_N_KV_HEADS * headDim;
+    const NnUint seqLen = 64u;
+    const NnUint qDim = KV_TEST_N_HEADS * headDim;
+    const NnSize perSlotK = kvTestKPerSlotBytes(kvType, seqLen, kvWidth);
+
+    std::vector<std::vector<float>> kRows(seqLen), vRows(seqLen);
+    for (NnUint t = 0; t < seqLen; t++) {
+        kRows[t].resize(kvWidth);
+        vRows[t].resize(kvWidth);
+        for (NnUint c = 0; c < kvWidth; c++) {
+            kRows[t][c] = kvTestValue(t, c, 31u);
+            vRows[t][c] = kvTestValue(t, c, 32u);
+        }
+    }
+    std::vector<float> q(qDim);
+    for (NnUint i = 0; i < qDim; i++)
+        q[i] = kvTestValue(i, 0u, 33u);
+
+    struct PipeSet {
+        float pos = 0.0f;
+        float slot = 0.0f;
+        std::vector<float> xk;
+        std::vector<float> xv;
+    };
+    PipeSet pipeSet;
+    pipeSet.xk.resize(kvWidth);
+    pipeSet.xv.resize(kvWidth);
+
+    NnShiftOpCodeConfig kCfg{};
+    kCfg.indexPipeIndex = 0u;
+    kCfg.slotPipeIndex = 1u;
+    kCfg.kvSlotStride = (NnUint)perSlotK; // K: per-slot byte stride
+    kCfg.kvRole = (NnUint)KV_ROLE_K;
+
+    NnShiftOpCodeConfig vCfg{};
+    vCfg.indexPipeIndex = 0u;
+    vCfg.slotPipeIndex = 1u;
+    vCfg.kvSlotStride = seqLen; // V: token rows per slot
+    vCfg.kvRole = (NnUint)KV_ROLE_V;
+
+    NnMultiHeadAttOpConfig aCfg{};
+    aCfg.nHeads = KV_TEST_N_HEADS;
+    aCfg.nHeads0 = KV_TEST_N_HEADS;
+    aCfg.nKvHeads = KV_TEST_N_KV_HEADS;
+    aCfg.headDim = headDim;
+    aCfg.seqLen = seqLen;
+    aCfg.qSliceD0 = qDim;
+    aCfg.kvDim0 = kvWidth;
+    aCfg.positionPipeIndex = 0u;
+    aCfg.queryBufferIndex = 0u;
+    aCfg.keyCacheBufferIndex = 1u;
+    aCfg.valueCacheBufferIndex = 2u;
+    aCfg.attBufferIndex = 3u;
+    aCfg.slotPipeIndex = 1u;
+    aCfg.kvSlotStride = seqLen;
+
+    auto runCase = [&](bool sliced) {
+        const NnUint nHeads0 = sliced ? 2u : KV_TEST_N_HEADS;
+        const NnUint qStart = sliced ? 2u * headDim : 0u;
+        const NnUint kvStart = sliced ? headDim : 0u;
+        const NnUint nCols = sliced ? headDim : kvWidth;
+        const NnUint outDim = nHeads0 * headDim;
+
+        aCfg.nHeads0 = nHeads0;
+        aCfg.qSliceD0 = outDim;
+        aCfg.qStart = qStart;
+        aCfg.qStride = sliced ? qDim : 0u;
+        aCfg.kvStart = kvStart;
+        aCfg.kvStride = sliced ? kvWidth : 0u;
+        kCfg.dstRowStride = sliced ? kvWidth : 0u;
+        kCfg.dstColStart = sliced ? kvStart : 0u;
+        vCfg.dstRowStride = sliced ? kvWidth : 0u;
+        vCfg.dstColStart = sliced ? kvStart : 0u;
+
+        std::vector<NnByte> kBuf(perSlotK, 0);
+        std::vector<NnByte> vBuf((NnSize)seqLen * getBytes(kvType, kvWidth), 0);
+        std::vector<float> att((NnSize)nHeads0 * seqLen, 0.0f);
+        std::vector<float> z(outDim, 0.0f);
+
+        NnBufferConfig bufferCfgs[4] = {};
+        bufferCfgs[0].name = (char *)"q";
+        bufferCfgs[0].size = size2D(F_32, 1u, qDim);
+        bufferCfgs[1].name = (char *)"k_cache";
+        bufferCfgs[1].size = sizeKvCacheK(kvType, 1u, seqLen, kvWidth);
+        bufferCfgs[2].name = (char *)"v_cache";
+        bufferCfgs[2].size = sizeKvCacheV(kvType, 1u, seqLen, kvWidth);
+        bufferCfgs[3].name = (char *)"att";
+        bufferCfgs[3].size = size2D(F_32, 1u, nHeads0 * seqLen);
+        NnByte *buffersArr[4] = {(NnByte *)q.data(), kBuf.data(), vBuf.data(), (NnByte *)att.data()};
+
+        NnByte *pipes[4] = {
+            (NnByte *)&pipeSet.pos,
+            (NnByte *)&pipeSet.slot,
+            (NnByte *)pipeSet.xk.data(),
+            (NnByte *)pipeSet.xv.data()};
+        NnPipeConfig pipeCfgs[4] = {};
+        pipeCfgs[0].name = (char *)"pos";
+        pipeCfgs[0].size = size2D(F_32, 1u, 1u);
+        pipeCfgs[1].name = (char *)"slot";
+        pipeCfgs[1].size = size2D(F_32, 1u, 1u);
+        pipeCfgs[2].name = (char *)"xk";
+        pipeCfgs[2].size = size2D(F_32, 1u, nCols);
+        pipeCfgs[3].name = (char *)"xv";
+        pipeCfgs[3].size = size2D(F_32, 1u, nCols);
+
+        std::vector<float> shiftIn(nCols);
+        NnByte *shiftInPtrs[1] = {(NnByte *)shiftIn.data()};
+        NnByte *kOutPtrs[1] = {kBuf.data()};
+        NnByte *vOutPtrs[1] = {vBuf.data()};
+        NnByte *attPtrs[1] = {(NnByte *)z.data()};
+
+        NnCpuOpContext kCtx{};
+        kCtx.name = "test_att_shift_k";
+        kCtx.opConfig = &kCfg;
+        kCtx.input = shiftInPtrs;
+        kCtx.output = kOutPtrs;
+        kCtx.inputSize = size2D(F_32, 1u, nCols);
+        kCtx.outputSize = size1D(kvType, (NnUint)kBuf.size());
+        kCtx.pipes = pipes;
+        kCtx.pipeConfigs = pipeCfgs;
+        kCtx.nBatches = 1u;
+
+        NnCpuOpContext vCtx{};
+        vCtx.name = "test_att_shift_v";
+        vCtx.opConfig = &vCfg;
+        vCtx.input = shiftInPtrs;
+        vCtx.output = vOutPtrs;
+        vCtx.inputSize = size2D(F_32, 1u, nCols);
+        vCtx.outputSize = size1D(kvType, seqLen * kvWidth); // executor PNTR_RAW view
+        vCtx.pipes = pipes;
+        vCtx.pipeConfigs = pipeCfgs;
+        vCtx.nBatches = 1u;
+
+        NnCpuOpContext aCtx{};
+        aCtx.name = "test_att_quant";
+        aCtx.opConfig = &aCfg;
+        aCtx.input = attPtrs;
+        aCtx.output = attPtrs;
+        aCtx.inputSize = size2D(F_32, 1u, outDim);
+        aCtx.outputSize = size2D(F_32, 1u, outDim);
+        aCtx.buffers = buffersArr;
+        aCtx.bufferConfigs = bufferCfgs;
+        aCtx.pipes = pipes;
+        aCtx.pipeConfigs = pipeCfgs;
+        aCtx.nBatches = 1u;
+        initMultiHeadAttForward(&aCtx);
+
+        NnCpuOpForward shiftF = (kvType == F_Q4_KV) ? shiftForward_F32_F32_Q4KV : shiftForward_F32_F32_Q2KV;
+        NnCpuOpForward attF = (kvType == F_Q4_KV) ? multiHeadAttForward_F32_Q4KV_F32 : multiHeadAttForward_F32_Q2KV_F32;
+
+        auto step = [&](NnUint pos) {
+            pipeSet.pos = (float)pos;
+            for (NnUint c = 0; c < nCols; c++)
+                shiftIn[c] = kRows[pos][kvStart + c];
+            shiftF(1u, 0u, 1u, &kCtx);
+            for (NnUint c = 0; c < nCols; c++)
+                shiftIn[c] = vRows[pos][kvStart + c];
+            shiftF(1u, 0u, 1u, &vCtx);
+            attF(1u, 0u, 1u, &aCtx);
+        };
+
+        // Feed tokens 0..45 across the 32-token seal boundary and compare the
+        // attention output against the FP32 reference at checkpoints.
+        std::vector<float> golden;
+        for (NnUint pos = 0; pos <= 45u; pos++) {
+            step(pos);
+            if (pos == 20u || pos == 31u || pos == 33u || pos == 45u) {
+                kvTestGoldenAtt(kRows, vRows, q.data(), pos, qStart / headDim, nHeads0, golden);
+                nn_test::requireClose("attQuant_scores", z.data(), golden.data(), outDim, epsilon);
+            }
+        }
+        // Rollback replay: fresh values for tokens 30/31, then continue.
+        for (NnUint c = 0; c < kvWidth; c++) {
+            kRows[30][c] = kvTestValue(30u, c, 91u);
+            kRows[31][c] = kvTestValue(31u, c, 92u);
+            vRows[30][c] = kvTestValue(30u, c, 93u);
+            vRows[31][c] = kvTestValue(31u, c, 94u);
+        }
+        step(30u);
+        step(31u);
+        for (NnUint pos = 32u; pos <= 50u; pos++)
+            step(pos);
+        kvTestGoldenAtt(kRows, vRows, q.data(), 50u, qStart / headDim, nHeads0, golden);
+        nn_test::requireClose("attQuant_replay", z.data(), golden.data(), outDim, 2.0f * epsilon);
+    };
+
+    runCase(false);
+    runCase(true);
+
+    printPassed(kvType == F_Q4_KV ? "multiHeadAttQuantQ4_KV" : "multiHeadAttQuantQ2_KV");
+}
+
+} // namespace
+
 int main() {
     initQuants();
 
@@ -768,5 +1231,11 @@ int main() {
     testLlamafileSgemm();
     testScale();
     testTopk();
+    testShiftQuantKvK(F_Q4_KV, 0.06f);
+    testShiftQuantKvK(F_Q2_KV, 0.30f);
+    testShiftQuantKvV(F_Q4_KV, 0.06f);
+    testShiftQuantKvV(F_Q2_KV, 0.30f);
+    testMultiHeadAttQuantKv(F_Q4_KV, 0.06f);
+    testMultiHeadAttQuantKv(F_Q2_KV, 0.30f);
     return 0;
 }

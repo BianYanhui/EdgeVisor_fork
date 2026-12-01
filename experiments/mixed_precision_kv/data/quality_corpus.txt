@@ -1,0 +1,324 @@
+Section one: the architecture of a modern graphics processor.
+
+A graphics processing unit is built around an array of streaming multiprocessors. Each
+multiprocessor owns a register file, a small software managed scratchpad, a scheduler that
+issues warps of thirty-two threads, and a set of special function units for transcendental
+arithmetic. Latency hiding replaces the deep caches of a general purpose core: when one warp
+stalls on a memory reference the scheduler switches to another, so occupancy matters more
+than the depth of any single instruction pipeline. Memory is organised as a hierarchy that
+begins with registers, continues through shared memory and a read only texture path, and ends
+in several gigabytes of high bandwidth dynamic memory. The cost of moving a cache line from
+that last level dominates most kernels, which is why so much engineering effort goes into
+tiling, into keeping reusable operands resident on chip, and into arranging threads so that
+neighbouring lanes touch neighbouring addresses. A matrix multiplication with dimensions in
+the thousands, for instance, becomes efficient only after both operands have been staged
+through shared memory in square tiles and each thread has accumulated a small block of the
+result in registers. Without that staging the arithmetic units idle while the memory system
+saturates, and the achieved throughput falls far below the peak printed on the datasheet.
+
+Section two: how a compiler turns source into machine code.
+
+Compilation is usually described as a sequence of translations between intermediate
+representations rather than a single leap from text to instructions. The front end parses the
+program, resolves names, and checks types, producing a tree that still resembles the source.
+That tree is lowered into a control flow graph in static single assignment form, where every
+value is defined exactly once and phi nodes reconcile definitions arriving along different
+edges. Optimisation passes then rewrite this graph: constant propagation folds expressions
+whose inputs are known, dead code elimination removes results nobody reads, loop invariant
+code motion hoists work out of loops, and inlining replaces a call site with the body of the
+callee so that the constant arguments of the caller can specialise it. Register allocation
+follows, treating the problem as graph colouring over interference constraints, and spills
+whatever does not fit to the stack. Instruction selection finally maps the remaining
+operations onto the target instruction set, and a scheduler reorders them to cover the
+latency of the pipeline. Each stage must be conservative about the assumptions it makes,
+because a transformation that is merely wrong on one edge case will silently corrupt a
+program that appeared to pass every test.
+
+Section three: transmission control protocol and congestion control.
+
+The transport layer of the internet offers a reliable ordered byte stream on top of an
+unreliable datagram service. Sequence numbers let a receiver detect gaps, reorder what
+arrived out of order, and discard duplicates, while cumulative acknowledgements tell the
+sender how far the stream has been consumed. Because the sender may only have a bounded
+amount of unacknowledged data outstanding, the size of that window decides the achievable
+throughput at any given round trip time. Early implementations discovered the window
+empirically: they began with a small congestion window, increased it by roughly one segment
+per acknowledged segment, and halved it whenever a loss was inferred. That additive increase
+and multiplicative decrease rule produces the familiar sawtooth and keeps competing flows
+roughly fair, but it interprets every loss as a congestion signal, which is a poor assumption
+on wireless links where corruption is common and queueing is not. Later algorithms measure
+the delivery rate directly and estimate the amount of data queued in the path, so they can
+distinguish a full buffer from a noisy channel. Modern data centres go further and replace
+loss based control with explicit notifications and with credit schemes, because at a few
+microseconds of round trip time the feedback loop itself becomes the bottleneck.
+
+Section four: the structure and replication of cells.
+
+A living cell is bounded by a lipid bilayer studded with proteins that decide what may cross
+it. Inside, the genetic material is stored as double stranded deoxyribonucleic acid wound
+around histone octamers and further coiled into chromatin. Transcription factors bind
+regulatory regions and recruit an RNA polymerase, which reads one strand and emits a
+complementary messenger molecule. That messenger is spliced, exported through a nuclear
+pore, and translated by ribosomes into a chain of amino acids that folds into a functional
+protein. Energy for all of this comes from a proton gradient maintained across an inner
+membrane: electrons are passed along a chain of carriers, protons are pumped outward, and
+the resulting electrochemical potential drives a rotary motor that phosphorylates adenosine
+diphosphate. Replication copies the genome before division, and the fidelity of that copying
+depends on proofreading by the polymerase itself plus a mismatch repair system that scans
+the new strand for distortions. Errors that escape both layers become heritable variation,
+which is the raw material of evolution and also the origin of many cancers.
+
+Section five: the history of numerical weather prediction.
+
+Forecasting the atmosphere by computation began with a hand calculation performed on a
+lattice of grid points, organised so that each stage of the arithmetic could be handed to a
+different person in a row. The equations solved were a filtered form of the primitive
+equations, chosen because the unfiltered version admits high frequency gravity waves whose
+time scale is far shorter than the phenomena of interest and which would force an
+impractically small timestep. As machines grew faster, the grid resolution increased and
+more complete physics entered the model: radiative transfer split into many spectral bands,
+moist processes represented by bulk schemes for cloud droplets and ice crystals, turbulence
+closed by a boundary layer parameterisation, and the land surface coupled through fluxes of
+heat and moisture. The single deterministic forecast was eventually replaced by an ensemble
+of integrations perturbed at the analysis stage, because the atmosphere is chaotic and no
+single trajectory can represent the range of plausible outcomes. Verification moved from a
+simple comparison of pressure patterns to probabilistic scores that reward a forecast for
+assigning high probability to what actually occurred.
+
+Section six: sorting, searching, and the limits of comparison.
+
+Comparison based sorting cannot beat a lower bound that grows with the logarithm of the
+number of possible orderings. Merge sort attains that bound by dividing the input, sorting
+each half, and merging the results in linear time, at the price of an auxiliary array.
+Quicksort attains the same expected bound without that array, but its worst case degrades
+badly on adversarial input, so production libraries use a hybrid that switches to insertion
+sort below a small threshold and falls back to a heap based method when recursion grows too
+deep. Searching a sorted array by halving the interval is optimal up to constant factors,
+yet on real hardware the constant matters enormously: a branching search pays a cache miss
+at nearly every step, so a layout that packs several keys per node and compares them in a
+vector register often wins despite performing more comparisons. Radix methods abandon
+comparison altogether and distribute records into buckets by successive digits, achieving
+linear time when the key length is bounded. The lesson generalises: an asymptotic statement
+describes how cost grows, not what it is, and the constant is where engineering lives.
+
+Section seven: distributed consensus and failure detection.
+
+A set of machines that must agree on a single history cannot do so reliably if any of them
+may stop without warning, unless a majority remains reachable. The classic protocol
+progresses through terms: a candidate requests votes, a majority grants them, and the winner
+replicates entries to the followers. An entry is committed once a majority has stored it, and
+a later leader must carry forward every committed entry even if its own log lacked them.
+Safety comes from an election restriction that prevents a candidate with a stale log from
+winning. Liveness, in contrast, cannot be guaranteed in an asynchronous network, because a
+message may be arbitrarily delayed and a node cannot distinguish a slow peer from a dead one.
+Practical systems therefore rely on timeouts: a follower that hears nothing for long enough
+promotes itself, and randomised delays reduce the chance that all candidates split the vote
+forever. Operators then face the opposite risk, since an aggressive timeout causes
+needless elections under transient load, and each election stalls the write path.
+
+Section eight: quantisation of neural network activations and caches.
+
+Storing every weight and every cached tensor as a thirty-two bit float is convenient and
+wasteful. Quantisation replaces those values with low precision integers together with a
+scale, and sometimes a zero point, so that a group of values shares a small amount of
+metadata. Symmetric schemes map the interval symmetric about zero and store only a scale,
+which makes the dequantisation a single multiply and lets integer dot products run on
+hardware built for eight bit arithmetic. The error introduced is not uniform: values near
+the extremes of a group quantise coarsely, and a group that happens to contain one outlier
+wastes most of its representable range on values that are never used. Splitting a row into
+smaller groups reduces that waste and increases the metadata overhead, and the tradeoff
+between the two is what most practical formats are choosing. For a key value cache the
+situation is sharper still, because the cache accumulates over a long context and its
+contents are read at every subsequent step. A four bit cache with a residual window of
+recent tokens in full precision keeps the most error sensitive positions exact while
+compressing history, which is why the residual window exists at all.
+
+Section nine: the physics of semiconductor scaling.
+
+For decades the density of transistors on an integrated circuit doubled at a predictable
+interval, and each generation switched faster while consuming less energy per operation.
+That relationship has weakened. Feature sizes no longer shrink the way the name suggests,
+because the gate controls only a finite length of channel and the electric field from the
+drain reaches further as the channel shortens. Designers responded by changing geometry:
+fins that raise the channel above the substrate, then stacked sheets that surround it on
+several sides, both restore electrostatic control at the cost of a more difficult
+fabrication sequence. Voltage scaling stalled around one volt because a lower supply
+narrows the margin between on and off states faster than it saves dynamic energy, and
+leakage current grows as the threshold falls. The consequence is that power density, not
+device count, now limits what a single die can do. Chiplets and specialised accelerators are
+the industry's answer, trading the cheap communication inside a die for the ability to
+build large systems from smaller pieces that each run at a comfortable power density.
+
+Section ten: storage, indexing, and write amplification.
+
+A log structured merge tree buffers writes in memory, sorts them, and flushes the sorted
+run to disk as an immutable file. Reads then consult the memory table and a cascade of runs
+from newest to oldest, using a compact filter at each level to avoid touching files that
+cannot contain the key. Because files are never modified in place, a deletion becomes a
+tombstone and an update becomes a newer version, and background compaction eventually
+merges overlapping runs to reclaim the space. Compaction is where the cost hides: rewriting
+a byte that was already written several times multiplies the physical traffic, and the
+multiplier grows with the number of levels and with how eagerly the policy compacts. A
+tiered policy reduces write amplification by merging similarly sized runs in bulk, but it
+increases the number of runs a read must consult and therefore the tail latency. Choosing
+between the two is a statement about which workload matters more, and no single setting
+serves an ingest pipeline and a point lookup service equally well.
+
+Section eleven: measuring latency honestly.
+
+An average latency figure is almost always misleading, because the distribution of request
+times has a long right tail and the tail is what users notice. Reporting the median alone
+hides the requests that took ten times as long, while reporting only the maximum invites
+conclusions drawn from a single scheduling hiccup. A useful summary therefore pairs a
+central statistic with one or more high percentiles, states the sample size, and says
+whether the measurement includes queueing before the service or only the service itself.
+Two systems can share a median and differ by an order of magnitude at the ninety-ninth
+percentile, and the difference usually comes from a specific mechanism: a garbage
+collector pausing, a lock held across an input operation, a retry storm, or a cold cache
+after a deploy. Attribution requires more than a stopwatch, which is why tracing every
+request through its stages is worth the overhead when the tail is the thing being fixed.
+The same discipline applies to throughput, where a number quoted without the concurrency
+and the request mix that produced it cannot be compared to anything.
+
+Section twelve: image formation and the sampling theorem.
+
+A lens forms an image by delaying wavefronts so that they converge, and the sharpness of
+that image is limited by diffraction: the aperture cannot be larger than the physical
+opening allows, and a smaller opening spreads each point of light over a wider disc. A
+sensor samples that continuous image on a rectangular lattice of photosites, and the
+sampling theorem says the lattice must be fine enough to represent the highest spatial
+frequency present, otherwise those frequencies fold down and appear as coarser patterns
+that were never in the scene. Real sensors do not satisfy the theorem, so an optical low
+pass filter or the finite area of each photosite is relied upon to suppress the content
+that would alias. Colour complicates the arrangement, since each photosite measures only
+one band and the missing two must be interpolated from neighbours, which introduces its own
+artefacts along high contrast edges. Exposure is a second constraint: the number of
+photons collected follows a counting distribution, so short exposures are dominated by
+noise and long exposures by the saturation of the fullest wells.
+
+Section thirteen: reinforcement learning from sparse reward.
+
+An agent that must discover a sequence of actions leading to a distant reward faces an
+exploration problem before it faces a learning problem. Random exploration finds nothing in
+a space where almost every trajectory fails, so the reward signal never arrives and the
+value estimates stay flat. Practitioners therefore reshape the problem: they add
+intermediate rewards that guide without changing the optimal policy, they start the agent
+near states that matter, they imitate a demonstration, or they learn a model of the
+environment and plan inside it. Each remedy has a failure mode. A shaping term that is not
+policy invariant induces the agent to farm it instead of solving the task. Starting from
+favourable states leaves the agent unable to recover once it drifts away from them.
+Imitation caps the agent at the demonstrator's competence unless it is followed by
+improvement. Learned models drift, and a policy optimised against a drifted model exploits
+precisely the region where the model is wrong. What survives all of this is the
+observation that the distribution of experience matters as much as the algorithm that
+consumes it.
+
+Section fourteen: the economics of shared infrastructure.
+
+A cluster is a capital expense that must be amortised across the work it performs, so the
+interesting quantity is not the peak capability but the utilisation achieved over a month.
+Idle capacity has three sources that behave differently. The first is fragmentation: free
+resources exist but are scattered in shapes that no waiting job can use, which is solved by
+scheduling in larger units, by preemption, or by moving work to the resource rather than
+the reverse. The second is the queue: a job that waits for a specific accelerator type is
+idle demand, and mixing workloads that prefer different shapes raises the fraction of
+capacity that is busy. The third is the tail of a long job, which holds a whole allocation
+while using a small part of it, and checkpointing plus resumption converts that tail into
+opportunity. Against all of this sits the cost of interference, since co-locating workloads
+that compete for the same cache or the same memory bandwidth degrades both. Measurement
+must therefore attribute throughput to the specific mixture in which it was observed.
+
+Section fifteen: verifying that a change is safe.
+
+A regression test is valuable only if it can fail. A test that asserts nothing, or that
+passes whether or not the defect is present, consumes time and creates false confidence,
+and such tests accumulate silently because nothing about them looks broken. The discipline
+that prevents this compares the test against a deliberately broken build: if the test still
+passes when the behaviour it claims to protect is removed, it is not testing that
+behaviour. Beyond individual tests, a change should be evaluated by what it can affect
+rather than by what it was written to change. A modification to a memory layout can alter
+the rounding of an accumulation, which alters a sampled token, which alters every
+subsequent token, and the difference will only appear in an end to end comparison. Fixing
+the seed and comparing the produced text is a blunt instrument, but it catches precisely
+those cases, and a numeric tolerance on an intermediate tensor catches them earlier. The
+strongest evidence combines both, records the exact command that produced each number, and
+keeps the artefact long enough for someone else to reproduce it.
+
+Section sixteen: routing and the shape of a wide area network.
+
+Packets do not travel along a single path chosen once by a central authority. Each router
+independently consults its own table and forwards a packet to a neighbour it believes is
+closer to the destination, and those beliefs are formed by a distributed protocol that
+floods reachability information and then computes shortest paths under a locally known
+cost. Because the cost metric is administrative rather than physical, traffic frequently
+crosses a continent twice to honour a peering agreement, and the latency a user observes
+reflects economics as much as geography. Failures propagate through the same machinery: a
+link goes down, its neighbours advertise the change, and the rest of the network converges
+over seconds, during which forwarding loops are possible unless the protocol is designed to
+avoid them. The scale of the table is a separate problem, since every router must hold an
+entry for every announced prefix, and the number of prefixes grows faster than the number of
+networks because of fragmentation and multi-homing. Aggregation is the only durable
+answer, and it requires that address space be assigned in blocks that can be summarised.
+
+Section seventeen: temperature, throttling, and sustained clocks.
+
+A processor dissipates power as heat, and that heat must be conducted away through a
+thermal interface into a heatsink and then into the air. The path has a finite thermal
+resistance, so the junction temperature rises until the heat flow balances the dissipation.
+When the junction approaches its limit the hardware reduces frequency, then voltage, then
+in the extreme case stops issuing work altogether, and the sequence is invisible to the
+software except as a sudden drop in throughput. A short burst fits inside the thermal
+capacitance of the package and can run at a high clock without the junction rising much, so
+a benchmark that lasts a few seconds reports a frequency that a sustained workload can never
+hold. Accelerators intended for inference often have a generous burst budget and a modest
+sustained one, and their advertised peak assumes cooling that a dense chassis may not
+provide. Reporting a sustained figure therefore requires a warm up long enough for the
+thermal path to reach equilibrium, and a measurement window that is longer than the
+throttling period, otherwise the number describes the heatsink rather than the chip.
+
+Section eighteen: the semantics of a cache coherency protocol.
+
+When several cores share memory, each may hold a private copy of a line, and the hardware
+must present the illusion of a single location. A directory or a snooping bus tracks which
+cores hold a line and in what state: modified, exclusive, shared, or invalid. A read by a
+core that holds nothing triggers a request, and the response depends on whether some other
+core holds a dirty copy, in which case that copy must be written back or forwarded. A write
+requires exclusive ownership, so it invalidates every other copy before the store becomes
+visible. The protocol defines the order in which those invalidations are observed, and that
+order is what a memory model describes. A relaxed model permits a load to be reordered
+before an earlier store to a different address, which a programmer must then constrain with
+a fence or an atomic operation that carries the required ordering. Getting this wrong
+produces a bug that appears once in a million executions and vanishes under a debugger,
+because the debugger inserts synchronisation the original program never had.
+
+Section nineteen: reservoir sampling and streaming statistics.
+
+Data that arrives as a stream cannot be stored, so any statistic must be computed from a
+bounded amount of state. Counting is easy, and so is a running mean if the values are
+bounded, but quantiles are harder because the answer depends on the whole distribution.
+One approach keeps a fixed size sample chosen so that every element seen so far had an
+equal chance of being selected, which is achieved by accepting the element at index n with
+probability equal to the sample size divided by n and, when accepted, evicting a uniformly
+chosen member. The resulting sample supports an unbiased estimate of any quantile, though
+the variance at the extreme percentiles is large for small samples. A different approach
+maintains a compact summary whose error is bounded in rank rather than in probability, by
+merging adjacent bins whenever the summary grows too large. The two families answer
+slightly different questions, and a system that reports a ninety-ninth percentile from a
+hundred element reservoir is making a claim its sample cannot support.
+
+Section twenty: what a reproducible experiment requires.
+
+A measurement becomes evidence only when another person can repeat it. That implies a
+record of the exact revision of the code, the exact command line, the values of every
+environment variable that can alter behaviour, the hardware and driver versions, and the
+ambient conditions that could plausibly matter. It also implies that the measurement
+procedure be the same for every arm being compared, and that the order of arms be varied,
+because a machine that warms up over thirty minutes will favour whichever arm runs later.
+Repeated trials should be interleaved rather than run in blocks, and the summary should
+report the spread and not only the centre, since an arm that is faster on average but wild
+in the tail may still be the wrong choice. Artifacts should be kept until the claim they
+support is no longer cited, and the derived tables in a report should be regenerable from
+those artifacts by a script, so that a correction to the analysis does not require
+re-running the experiment. Above all, a number that cannot be reproduced should be labelled
+as such rather than quietly carried forward, because an unreproducible figure that enters a
+comparison table acquires authority it never earned.

@@ -1,0 +1,18 @@
+{
+  "llama3.2-3b": {
+    "calibrated_at": "2026-11-25T16:45:04",
+    "chars_per_token": 5.062034739454094
+  },
+  "prefill_sizes": {
+    "llama3.2-3b@prefill2000": 5.074715187198218,
+    "llama3.2-3b@prefill4048": 5.092218300633448,
+    "llama3.2-3b@prefill480": 4.979220265188996,
+    "qwen3-8b@prefill2000": 5.076372837401798,
+    "qwen3-8b@prefill4048": 5.093902581416499,
+    "qwen3-8b@prefill480": 4.993553902942134
+  },
+  "qwen3-8b": {
+    "calibrated_at": "2026-11-25T16:53:12",
+    "chars_per_token": 5.066225165562914
+  }
+}

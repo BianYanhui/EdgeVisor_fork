@@ -77,6 +77,205 @@ static bool envFlagEnabledDefault(const char *name, bool fallback) {
     return true;
 }
 
+// Mixed-precision KV precision the current session runs: the primary K/V
+// caches at g_runtimePrimaryKvType, the redundant/shadow copies at
+// g_runtimeShadowKvType. Both stay F_32 unless the run asked otherwise, and a
+// takeover only has to convert when the two differ.
+static NnFloatType g_runtimePrimaryKvType = F_32;
+static NnFloatType g_runtimeShadowKvType = F_32;
+
+// Device free bytes sampled just before the executor devices allocate, so the
+// [kv-memory] line can report what the device really lost. Zero when the
+// backend cannot report free memory (host CPU), which drops the delta only.
+static unsigned long long g_kvFreeBytesBeforeAlloc = 0ull;
+
+// Promote the redundant copy of `layer` to the primary precision before a
+// takeover starts running it as the executing copy. When both precisions are
+// equal the buffers were already allocated correctly and nothing happens, so
+// an FP32 run keeps the pre-mixed-precision behaviour exactly.
+//
+// Only the "red_*" buffers are converted (NnExecutor::promoteShadowKvLayer
+// filters on the name), so a layer a stage still owns keeps its primary cache.
+static void promoteRuntimeShadowLayer(NnExecutor *executor, NnUint layer) {
+    if (executor == nullptr || g_runtimePrimaryKvType == g_runtimeShadowKvType) return;
+    NnUint convertUs = 0u;
+    const NnUint filled = executor->executionPosition() + 1u;
+    const bool ok = executor->promoteShadowKvLayer(layer, g_runtimePrimaryKvType, filled, &convertUs);
+    std::printf("[kv-takeover-convert] node=%u layer=%u %s -> %s filled=%u convert_us=%u status=%s\n",
+        (unsigned)executor->nodeIndex(),
+        (unsigned)layer,
+        floatTypeToString(g_runtimeShadowKvType),
+        floatTypeToString(g_runtimePrimaryKvType),
+        (unsigned)filled,
+        (unsigned)convertUs,
+        ok ? "ok" : "skip");
+    std::fflush(stdout);
+}
+
+// Roll a redundant copy back to the shadow precision after it stops executing
+// layers. Only the "red_*" buffers are touched, so a layer this stage still
+// owns as primary keeps its full-precision cache untouched.
+static void demoteRuntimeShadowLayer(NnExecutor *executor, NnUint layer) {
+    if (executor == nullptr || g_runtimePrimaryKvType == g_runtimeShadowKvType) return;
+    const bool ok = executor->demotePrimaryKvToShadow(layer, g_runtimeShadowKvType);
+    if (ok) {
+        std::printf("[kv-rollback-convert] node=%u layer=%u %s -> %s status=ok\n",
+            (unsigned)executor->nodeIndex(),
+            (unsigned)layer,
+            floatTypeToString(g_runtimePrimaryKvType),
+            floatTypeToString(g_runtimeShadowKvType));
+        std::fflush(stdout);
+    }
+}
+
+// Sum the KV bytes a node really allocated, straight from the built node
+// config, split by buffer role. This is measured allocation, not an estimate.
+//
+// The walk goes through the attention ops rather than buffer names alone,
+// because a KIVI K cache packs its 64B meta header and its 32-token FP32
+// residual window into the same per-slot blob: those bytes are real, but they
+// are not quantized payload, so quoting them separately is what makes the
+// compression ratio honest. The FP32 equivalent prices the same slot/width
+// geometry at four bytes per element.
+struct KvMemoryBreakdown {
+    unsigned long long primaryKvBytes = 0ull;
+    unsigned long long shadowKvBytes = 0ull;
+    unsigned long long metaAndResidualBytes = 0ull;
+    unsigned long long tempScratchBytes = 0ull;
+    unsigned long long fp32EquivBytes = 0ull;
+    unsigned long long totalKvBytes = 0ull;
+};
+
+static void accumulateKvBreakdown(const NnNodeConfig *nodeConfig, KvMemoryBreakdown *out) {
+    if (nodeConfig == nullptr || out == nullptr) return;
+    // One entry per distinct KV buffer index, so a buffer shared by two
+    // segments (a takeover segment reuses red_k/red_v) is only counted once.
+    std::set<NnUint> seen;
+    for (NnUint s = 0u; s < nodeConfig->nSegments; ++s) {
+        const NnSegmentConfig &seg = nodeConfig->segments[s];
+        for (NnUint i = 0u; i < seg.nOps; ++i) {
+            const NnOpConfig &op = seg.ops[i];
+            if (op.code != OP_MULTIHEAD_ATT || op.config == nullptr) continue;
+            const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
+            const NnUint pair[2] = {cfg->keyCacheBufferIndex, cfg->valueCacheBufferIndex};
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
+            for (NnUint half = 0u; half < 2u; ++half) {
+                const NnUint bufIndex = pair[half];
+                if (bufIndex >= nodeConfig->nBuffers || !seen.insert(bufIndex).second) continue;
+                const NnBufferConfig &buf = nodeConfig->buffers[bufIndex];
+                const NnSize3D &size = buf.size;
+                const bool shadow = buf.name != nullptr && std::strncmp(buf.name, "red_", 4) == 0;
+                const unsigned long long bytes = (unsigned long long)size.nBytes;
+                out->totalKvBytes += bytes;
+                if (shadow) out->shadowKvBytes += bytes;
+                else out->primaryKvBytes += bytes;
+                if (!isKvQuantFloatType(size.floatType)) {
+                    out->fp32EquivBytes += bytes;
+                    continue;
+                }
+                // Quantized layout: reconstruct the slot count and the per-slot
+                // split so meta + residual can be separated from the codes.
+                const NnUint seqLen = cfg->seqLen;
+                const NnUint slots = (uint64_t)seqLen != 0ull && ((NnSize)size.y % (NnSize)seqLen) == 0u
+                    ? (NnUint)((NnSize)size.y / (NnSize)seqLen) : 1u;
+                // One cache of this pair, priced at four bytes per element.
+                out->fp32EquivBytes += (unsigned long long)seqLen * (unsigned long long)kvWidth
+                    * (unsigned long long)slots * 4ull;
+                if (half == 0u && seqLen != 0u && kvWidth != 0u) {
+                    // K: per slot [meta][groups][residual]. V is a plain blocked
+                    // matrix with no in-band metadata, so only K contributes.
+                    const unsigned long long residualPerSlot =
+                        (unsigned long long)KV_QUANT_GROUP_SIZE * (unsigned long long)kvWidth * 4ull;
+                    out->metaAndResidualBytes += (unsigned long long)kvCacheKMetaBytes()
+                        * (unsigned long long)slots + residualPerSlot * (unsigned long long)slots;
+                }
+            }
+        }
+    }
+    // A quantized K cache carries its own 32-token residual inside the counted
+    // bytes; the FP32 equivalent already prices those tokens at full width, so
+    // the ratios keep comparing like with like.
+}
+
+// Report the real KV allocation. `deviceFreeBefore` / `deviceFreeAfter` bracket
+// the CUDA/Vulkan allocation so the log can quote what the device actually
+// lost, which is the only number that catches allocator padding.
+static void logKvMemory(const char *role, NnUint nodeIndex, const NnNodeConfig *nodeConfig,
+                        unsigned long long deviceFreeBefore, unsigned long long deviceFreeAfter) {
+    if (nodeConfig == nullptr) return;
+    KvMemoryBreakdown kv;
+    accumulateKvBreakdown(nodeConfig, &kv);
+    if (kv.totalKvBytes == 0ull) return;
+    // The per-layer conversion scratch a Q2 -> Q4/F32 promotion materializes is
+    // bounded by one group of channels over the widest KV row in the graph.
+    NnUint widestKv = 0u;
+    for (NnUint b = 0u; b < nodeConfig->nBuffers; ++b) {
+        const NnBufferConfig &buf = nodeConfig->buffers[b];
+        if (buf.size.floatType == F_32 && buf.size.x > widestKv) widestKv = buf.size.x;
+    }
+    kv.tempScratchBytes = (unsigned long long)KV_QUANT_GROUP_SIZE * (unsigned long long)widestKv * 4ull;
+    const unsigned long long deviceDelta =
+        (deviceFreeBefore > deviceFreeAfter) ? (deviceFreeBefore - deviceFreeAfter) : 0ull;
+    const double ratio = kv.fp32EquivBytes == 0ull
+        ? 0.0 : (double)kv.totalKvBytes / (double)kv.fp32EquivBytes;
+    std::printf("[kv-memory] role=%s node=%u primary_kv_bytes=%llu shadow_kv_bytes=%llu "
+                "meta_and_residual_bytes=%llu temp_scratch_bytes=%llu total_kv_bytes=%llu "
+                "fp32_equiv_bytes=%llu compression_ratio=%.4f device_vram_delta_bytes=%llu\n",
+        role == nullptr ? "unknown" : role,
+        (unsigned)nodeIndex,
+        kv.primaryKvBytes,
+        kv.shadowKvBytes,
+        kv.metaAndResidualBytes,
+        kv.tempScratchBytes,
+        kv.totalKvBytes,
+        kv.fp32EquivBytes,
+        ratio,
+        deviceDelta);
+    std::fflush(stdout);
+}
+
+// Print what the mixed-precision conversions cost once the run is over. Quiet
+// unless the run asked for a benchmark or something was actually converted.
+// --pp-float-type dynamic needs one object to hold the wire-mode decision: the
+// executor gates which PP cast runs and the transport decides which payload the
+// framing header describes. `dynamic` comes from the run's own configuration
+// (CLI/env on the root, the bootstrap packet on a worker) rather than from the
+// built graph, because a last stage carries only pp_cast_in and would be
+// indistinguishable from a static Q80 receiver.
+//
+// Returns without touching anything for a static run, so its framing and byte
+// counts stay exactly what they were.
+static void enableNetworkPpDynamicMode(NnNetwork *network, NnExecutor &executor, bool dynamic,
+                                       const char *who, NnUint nodeIndex) {
+    if (!dynamic) return;
+    if (network == nullptr) return;
+    executor.setPpDynamicMode(true);
+    NnPpDynamicState *state = executor.ppDynamicState();
+    if (state == nullptr) return;
+    network->setPpDynamicMode(true);
+    network->setPpDynamicState(state);
+    std::printf("💡 [pp-precision] activation=dynamic(f32<->q80) role=%s node=%u cast_gate=executor wire_state=shared\n",
+        who == nullptr ? "unknown" : who, (unsigned)nodeIndex);
+    std::fflush(stdout);
+}
+
+static void logKvSummary(const char *role, NnUint nodeIndex, const NnExecutor &executor, bool benchmark) {    if (!benchmark && executor.kvConvertCount() == 0u) return;
+    std::printf("[kv-summary] role=%s node=%u convert_count=%u convert_us=%llu\n",
+        role == nullptr ? "unknown" : role,
+        (unsigned)nodeIndex,
+        (unsigned)executor.kvConvertCount(),
+        executor.kvConvertUsTotal());
+    std::fflush(stdout);
+}
+
+// PP activation traffic for one finished session. Printed for every PP run
+// (i.e. whenever this node participates in a stage handoff), because the wire
+// byte count is the whole point of --pp-float-type: a 3072-dim activation is
+// 12288 bytes per token per boundary at F_32 and 3264 at Q80.
+static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &executor, NnNetwork *network, const NnNetConfig *netConfig);
+
+
+
 // E5 test-only phase marker.  It is a no-op unless EDGEVISOR_E5_PHASE_LOG is
 // configured; the optional hold lets an external fault injector land inside
 // a named protocol phase instead of racing an arbitrary token.
@@ -283,6 +482,42 @@ static NnUint findPipeIndexByName(const NnNetConfig *netConfig, const char *name
         if (pipeName != nullptr && std::strcmp(pipeName, name) == 0) return i;
     }
     return (NnUint)-1;
+}
+
+// PP activation traffic for one finished session. Printed for every PP run
+// (i.e. whenever this node participates in a stage handoff), because the wire
+// byte count is the whole point of --pp-float-type: a 3072-dim activation is
+// 12288 bytes per token per boundary at F_32 and 3264 at Q80.
+static void logPpCommSummary(const char *role, NnUint nodeIndex, NnExecutor &executor, NnNetwork *network, const NnNetConfig *netConfig) {
+    if (!executor.hasPpHop()) return;
+    NnNetwork::NnPpCommStats stats{};
+    if (network != nullptr) stats = network->getPpCommStats();
+    const NnFloatType wireType = executor.ppWireFloatType();
+    // The activation width is read from the graph's X pipe, which every PP
+    // stage has and which stays F_32 even when the wire pipe is Q80.
+    NnUint dim = 0u;
+    const NnUint xPipeIndex = findPipeIndexByName(netConfig, "X");
+    if (xPipeIndex != (NnUint)-1) dim = netConfig->pipes[xPipeIndex].size.x;
+    // A dynamic run carries a wire kind per token, so the "one" wire format it
+    // reports is the F32 upper bound; the [pp-dynamic-summary] line below has
+    // the real split.
+    const char *wireName = executor.ppDynamicMode() ? "dynamic" : floatTypeToString(wireType);
+    std::printf("[pp-comm] role=%s node=%u pp_float_type=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu "
+                "send_calls=%llu send_wire_bytes=%llu recv_calls=%llu recv_wire_bytes=%llu\n",
+        role == nullptr ? "unknown" : role,
+        (unsigned)nodeIndex,
+        wireName,
+        dim > 0u ? (size_t)getBytes(wireType, dim) : (size_t)0u,
+        dim > 0u ? (size_t)getBytes(F_32, dim) : (size_t)0u,
+        stats.sendCalls,
+        stats.sendWireBytes,
+        stats.recvCalls,
+        stats.recvWireBytes);
+    std::fflush(stdout);
+    // [pp-dynamic-summary]: how the link behaved and how much of it the Q80
+    // format bought. Printed by every node that took part in the decision.
+    if (network != nullptr) network->printPpDynamicSummary(role, nodeIndex);
+    executor.logPpPerf();
 }
 
 static NnBubbleShadowStats runBubbleShadowKv(NnExecutor *executor, const char *who, NnUint nodeIndex, NnUint position, NnUint batchSize) {
@@ -739,6 +974,10 @@ static void writeBootstrapPacket(NnNetwork *network, NnUint socketIndex, const A
     }
     p.maxSeqLen = args->maxSeqLen;
     p.syncType = (NnUint)args->syncType;
+    p.kvFloatType = (NnUint)args->kvFloatType;
+    p.shadowKvType = (NnUint)args->shadowKvType;
+    p.ppFloatType = (NnUint)args->ppFloatType;
+    p.ppDynamicMode = args->ppDynamicMode ? 1u : 0u;
     p.modelPathLen = 0u;
     p.ratiosLen = 0u;
     p.primarySkipLayersLen = 0u;
@@ -977,6 +1216,31 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
     args.runtimePrimarySkipLayersStr = nullptr;
     args.edgevisorAblationConfigPath = nullptr;
     args.shadowKvModeStr = nullptr;
+    args.kvFloatType = F_32;
+    args.shadowKvType = F_32;
+    args.kvFloatTypeExplicit = false;
+    args.shadowKvTypeExplicit = false;
+    args.ppFloatType = F_32;
+    args.ppFloatTypeExplicit = false;
+    args.ppDynamicMode = false;
+    if (const char *kvEnv = std::getenv("EDGEVISOR_KV_FLOAT_TYPE")) {
+        if (kvEnv[0] != '\0') {
+            args.kvFloatType = parseKvFloatTypeValue(kvEnv, false);
+            args.kvFloatTypeExplicit = true;
+        }
+    }
+    if (const char *shadowEnv = std::getenv("EDGEVISOR_SHADOW_KV_TYPE")) {
+        if (shadowEnv[0] != '\0') {
+            args.shadowKvType = parseKvFloatTypeValue(shadowEnv, true);
+            args.shadowKvTypeExplicit = true;
+        }
+    }
+    if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
+        if (ppEnv[0] != '\0') {
+            parsePpFloatTypeConfig(ppEnv, &args.ppFloatType, &args.ppDynamicMode);
+            args.ppFloatTypeExplicit = true;
+        }
+    }
     args.pointerSwizzlingModeStr = nullptr;
     args.jitModeStr = nullptr;
     args.vgModeStr = nullptr;
@@ -1367,6 +1631,15 @@ AppCliArgs AppCliArgs::parse(int argc, char* *argv, bool requireMode) {
             args.edgevisorAblationConfigPath = value;
         } else if (std::strcmp(name, "--shadow-kv-mode") == 0) {
             args.shadowKvModeStr = value;
+        } else if (std::strcmp(name, "--kv-float-type") == 0) {
+            args.kvFloatType = parseKvFloatTypeValue(value, false);
+            args.kvFloatTypeExplicit = true;
+        } else if (std::strcmp(name, "--shadow-kv-type") == 0) {
+            args.shadowKvType = parseKvFloatTypeValue(value, true);
+            args.shadowKvTypeExplicit = true;
+        } else if (std::strcmp(name, "--pp-float-type") == 0) {
+            parsePpFloatTypeConfig(value, &args.ppFloatType, &args.ppDynamicMode);
+            args.ppFloatTypeExplicit = true;
         } else if (std::strcmp(name, "--pointer-swizzling-mode") == 0) {
             args.pointerSwizzlingModeStr = value;
         } else if (std::strcmp(name, "--jit-mode") == 0) {
@@ -2332,6 +2605,7 @@ static WarmupCandidateResult probeWarmupCandidate(
         }
         std::vector<NnExecutorDevice> devices = resolveDevices(args, &net.netConfig, rootNodeConfig, &execution, planPtr.get());
         NnExecutor executor(&net.netConfig, rootNodeConfig, &devices, &execution, synchronizer.get(), true);
+        enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "root", 0u);
 
         if (uneven) {
             NnLocalWeightLoader localLoader(&executor, 0);
@@ -4541,10 +4815,19 @@ bool RootLlmInference::sendPendingLayerSwitchControlOnly(bool installKv) {
             for (NnUint layer : switchLayers) {
                 if (selfIsSource) {
                     executor->setPrimaryLayerEnabled(layer, false);
+                    // The layer leaves this stage, so the copy it kept as a
+                    // spare is no longer executing: put it back at the cheap
+                    // shadow precision. Only "red_*" buffers are touched, so
+                    // a layer this stage still owns as primary is unaffected.
+                    demoteRuntimeShadowLayer(executor, layer);
                     executor->setRedundantLayerEnabled(layer, false);
                 }
                 if (selfIsTarget) {
                     executor->setPrimaryLayerEnabled(layer, true);
+                    // The incoming layer becomes this stage's executing copy,
+                    // so its redundant cache has to carry the primary
+                    // precision before the gate opens on it.
+                    promoteRuntimeShadowLayer(executor, layer);
                     executor->setRedundantLayerEnabled(layer, true);
                 }
             }
@@ -5476,13 +5759,16 @@ void RootLlmInference::forward(bool collectProfile, bool deferProfileCollect) {
                 for (NnUint layer : switchLayers) {
                     if (selfIsSource) {
                         executor->setPrimaryLayerEnabled(layer, false);
+                        demoteRuntimeShadowLayer(executor, layer);
                         executor->setRedundantLayerEnabled(layer, false);
                     }
                     if (selfIsTarget) {
                         executor->setPrimaryLayerEnabled(layer, true);
                         // Same as on the workers: the incoming layer exists here only
                         // as a redundant segment, and that segment is what will run
-                        // it from now on. It is no longer a spare, so it must stay on.
+                        // it from now on. It is no longer a spare, so it must stay on
+                        // and has to carry the primary KV precision.
+                        promoteRuntimeShadowLayer(executor, layer);
                         executor->setRedundantLayerEnabled(layer, true);
                     }
                 }
@@ -6879,8 +7165,12 @@ static void enableArmedSlice(ArmedSlice *slice, bool replayActivation) {
         slice->layersEnabled = true;
         return;
     }
-    for (NnUint layer = slice->begin; layer < slice->end; ++layer)
+    for (NnUint layer = slice->begin; layer < slice->end; ++layer) {
+        // The redundant copy becomes the executing copy, so it has to carry the
+        // primary precision before the gate opens on it.
+        promoteRuntimeShadowLayer(g_failoverExecutor, layer);
         g_failoverExecutor->setRedundantLayerEnabled(layer, true);
+    }
     slice->layersEnabled = true;
     // The in-flight send already copied the pre-takeover activation out.
     // Run this slice once on that snapshot, then the retry sends it. Later
@@ -7111,19 +7401,35 @@ static ModelShape modelShapeFromHeader(const LlmHeader &header) {
     shape.maxSeqLen = header.seqLen;
     shape.nLayers = header.nLayers;
     shape.weightType = (int)header.weightType;
+    shape.kvFloatType = (unsigned)header.kvFloatType;
+    shape.shadowKvType = (unsigned)header.shadowKvType;
     return shape;
 }
 
 static std::map<std::string, unsigned> g_memoryLayerCap;
+// Free bytes each device reported, so the mixed-precision shadow budget can be
+// recomputed without a second probe.
+static std::map<std::string, unsigned long long> g_memoryFreeBytes;
 static std::string g_autoBoundaryDepths;
 
+// Cache key for one device. The port has to be part of it: a multi-worker run
+// on this host reaches 127.0.0.1:31301, :31302 and :31303, and keying on the
+// bare host made all three share one entry, so every stage reported the free
+// bytes of whichever worker happened to be probed first.
+static std::string memoryDeviceKey(const char *host, int port) {
+    if (host == nullptr) return std::string("local");
+    return std::string(host) + ":" + std::to_string(port);
+}
+
 static unsigned memoryLayerCap(const char *host, int port, const ModelShape &shape) {
-    const std::string key = host == nullptr ? std::string("local") : std::string(host);
+    const std::string key = memoryDeviceKey(host, port);
     const std::map<std::string, unsigned>::const_iterator found = g_memoryLayerCap.find(key);
     if (found != g_memoryLayerCap.end()) return found->second;
     if (host == nullptr) {
-        const unsigned cap = estimateResidentLayerCap(profileDeviceFreeBytes(), shape);
+        const unsigned long long freeBytes = profileDeviceFreeBytes();
+        const unsigned cap = estimateResidentLayerCap(freeBytes, shape);
         if (cap > 0u) g_memoryLayerCap[key] = cap;
+        if (freeBytes > 0ull) g_memoryFreeBytes[key] = freeBytes;
         return cap;
     }
     double ms = 0.0;
@@ -7135,9 +7441,21 @@ static unsigned memoryLayerCap(const char *host, int port, const ModelShape &sha
             shape.maxSeqLen, shape.nLayers, shape.weightType, &ms, &cap, name, sizeof(name), &freeBytes) || cap == 0u) {
         return 0u;
     }
+    if (freeBytes > 0ull) g_memoryFreeBytes[key] = freeBytes;
     const unsigned resident = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, shape) : cap;
     if (resident > 0u) g_memoryLayerCap[key] = resident;
     return resident;
+}
+
+// Free bytes this device reported, or 0 when it never answered. Cached next to
+// the layer cap so the mixed-precision shadow budget costs no extra probe.
+static unsigned long long memoryFreeBytes(const char *host, int port, const ModelShape &shape) {
+    const std::string key = memoryDeviceKey(host, port);
+    const std::map<std::string, unsigned long long>::const_iterator found = g_memoryFreeBytes.find(key);
+    if (found != g_memoryFreeBytes.end()) return found->second;
+    (void)memoryLayerCap(host, port, shape); // fills the cache
+    const std::map<std::string, unsigned long long>::const_iterator again = g_memoryFreeBytes.find(key);
+    return again == g_memoryFreeBytes.end() ? 0ull : again->second;
 }
 
 static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, const ModelShape *shape);
@@ -7432,6 +7750,71 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
     std::printf("redundancy: %s\n", formatBoundaryOverlap(overlaps).c_str());
     std::printf("shadow-coverage: %s\n", formatShadowPlacement(primary, overlaps).c_str());
     std::printf("shadow-coverage-note: placement intervals only; runtime takeover still stops on a gap, an unfilled shadow row, or a first or last stage\n");
+
+    // Mixed-precision shadow budget. The cap above prices every layer at full
+    // precision, so a Q4 primary / Q2 shadow run can hold more copies than it
+    // reports. Recompute the same memory-only budget from the exact per-layer
+    // KV bytes and print the difference next to the FP32 figure rather than
+    // replacing it, so an FP32-vs-mixed comparison stays readable.
+    const bool mixedKv = shape.shadowKvType != (unsigned)F_32 || shape.kvFloatType != (unsigned)F_32;
+    std::vector<unsigned> mixedCaps(plan->nStages, 0u);
+    // The F32 baseline for the same stage: identical primary residency, but the
+    // shadow copy priced at F_32 instead of shape.shadowKvType. That is the
+    // comparison the mixed line exists to make ("the same spare memory buys
+    // more redundant layers"), and it is only honest if the primary is held
+    // constant -- pricing it off the resident cap would let a Q4 primary inflate
+    // the F32 figure and hide the gain entirely.
+    std::vector<unsigned> fp32ShadowCaps(plan->nStages, 0u);
+    ModelShape f32ShadowShape = shape;
+    f32ShadowShape.shadowKvType = (unsigned)F_32;
+    if (mixedKv) {
+        for (NnUint s = 0u; s < plan->nStages; ++s) {
+            unsigned long long freeBytes = 0ull;
+            const NnUint nStageNodes = plan->stages[s].nNodes;
+            for (NnUint n = 0u; n < nStageNodes; ++n) {
+                const NnUint node = plan->stages[s].nodeIndices[n];
+                const char *host = nullptr;
+                int port = 0;
+                if (node > 0u && args->workerHosts != nullptr && (node - 1u) < args->nWorkers) {
+                    host = args->workerHosts[node - 1u];
+                    port = (int)args->workerPorts[node - 1u];
+                }
+                const unsigned long long nodeFree = memoryFreeBytes(host, port, shape);
+                // A restricted-budget run states its budget through
+                // EDGEVISOR_FREE_BYTES_OVERRIDE, which is the number every
+                // placement formula inside device_profile.hpp really spends.
+                // Applying it here too means a worker whose probe did not carry
+                // free bytes still prices its stage with the budget the run
+                // asked for, instead of collapsing stages 1..3 to zero while
+                // stage 0 (which always has a local free-byte reading) reports
+                // a real cap.
+                const unsigned long long nodeBudget =
+                    freeBytesOverride() > 0ull ? effectiveFreeBytes(nodeFree) : nodeFree;
+                if (nodeBudget == 0ull) { freeBytes = 0ull; break; }
+                if (freeBytes == 0ull || nodeBudget < freeBytes) freeBytes = nodeBudget;
+            }
+            mixedCaps[s] = freeBytes > 0ull
+                ? estimateShadowCapWithPrecision(freeBytes, primary[s], shape) : 0u;
+            fp32ShadowCaps[s] = freeBytes > 0ull
+                ? estimateShadowCapWithPrecision(freeBytes, primary[s], f32ShadowShape) : 0u;
+        }
+        std::printf("shadow-cap-mixed: primary=%s shadow=%s fp32_equiv_ratio=",
+            floatTypeToString((NnFloatType)shape.kvFloatType),
+            floatTypeToString((NnFloatType)shape.shadowKvType));
+        const unsigned seq = shape.maxSeqLen == 0u ? 2048u : shape.maxSeqLen;
+        const double fp32PerLayer = estimateKvCacheBytesPerLayer((unsigned)F_32, seq, kvDimOf(shape));
+        const double primaryPerLayer = estimateKvCacheBytesPerLayer(shape.kvFloatType, seq, kvDimOf(shape));
+        const double shadowPerLayer = estimateKvCacheBytesPerLayer(shape.shadowKvType, seq, kvDimOf(shape));
+        std::printf("primary=%.3f shadow=%.3f", fp32PerLayer > 0.0 ? primaryPerLayer / fp32PerLayer : 0.0,
+            fp32PerLayer > 0.0 ? shadowPerLayer / fp32PerLayer : 0.0);
+        for (NnUint s = 0u; s < plan->nStages; ++s) {
+            std::printf(" %u shadow_mem_cap=%u fp32=%u",
+                (unsigned)s, mixedCaps[s], fp32ShadowCaps[s]);
+        }
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+
     std::printf("shadow-cap:");
     for (NnUint s = 0u; s < plan->nStages; ++s) {
         const unsigned memSpare = caps[s] > primary[s] ? caps[s] - primary[s] : 0u;
@@ -7529,6 +7912,8 @@ static void installAutoBoundaryDepths(AppCliArgs *args, const NnUnevenPartitionP
 static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, const ModelShape *shape) {
     SpeedDeviceProfile profile = unknownSpeedProfile();
     const std::string key = host == nullptr ? std::string("local") : std::string(host);
+    // The memory caches key on host:port, the speed cache on host alone.
+    const std::string memKey = memoryDeviceKey(host, port);
     if (host != nullptr && knownSpeedProfile(host, &profile)) {
         if (shape != nullptr && live) {
             double ms = 0.0;
@@ -7539,7 +7924,11 @@ static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, 
             if (queryWorkerSpeedProfile(host, port, shape->dim, shape->hiddenDim, shape->nHeads, shape->nKvHeads,
                     shape->maxSeqLen, shape->nLayers, shape->weightType, &ms, &cap, name, sizeof(name), &freeBytes)
                     && cap > 0u) {
-                g_memoryLayerCap[key] = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
+                // Store the free bytes next to the cap: this probe is often the
+                // only one a device gets, and a later memoryFreeBytes() would
+                // otherwise hit the cap cache, skip its own probe, and report 0.
+                if (freeBytes > 0ull) g_memoryFreeBytes[memKey] = freeBytes;
+                g_memoryLayerCap[memKey] = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
                 profile.cap = std::min(profile.cap, cap);
             }
             cacheSpeedProfile(key, profile);
@@ -7561,7 +7950,8 @@ static SpeedDeviceProfile profileForHost(const char *host, int port, bool live, 
         profile = unknownSpeedProfile();
     } else {
         const unsigned resident = freeBytes > 0ull ? estimateResidentLayerCap(freeBytes, *shape) : cap;
-        if (resident > 0u) g_memoryLayerCap[key] = resident;
+        if (resident > 0u) g_memoryLayerCap[memKey] = resident;
+        if (freeBytes > 0ull) g_memoryFreeBytes[memKey] = freeBytes;
         profile = makeSpeedProfile(ms, cap, name[0] == '\0' ? "measured" : name);
     }
     cacheSpeedProfile(key, profile);
@@ -7612,7 +8002,7 @@ static std::string speedPackRatios(const AppCliArgs *args, NnUint nLayers, const
         };
         tighten(0u, std::string("local"));
         for (NnUint i = 0; i < args->nWorkers; ++i)
-            tighten(i + 1u, std::string(args->workerHosts[i]));
+            tighten(i + 1u, memoryDeviceKey(args->workerHosts[i], (int)args->workerPorts[i]));
     }
     std::ostringstream classes;
     for (NnUint i = 0; i < nNodes; ++i) {
@@ -7962,6 +8352,58 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
         std::printf("buffer: q80\n");
         std::fflush(stdout);
     }
+    // The CLI/environment wins over whatever loadLlmHeader defaulted to: a run
+    // that asked for a precision must get exactly that graph on every node.
+    if (args->kvFloatTypeExplicit) header.kvFloatType = args->kvFloatType;
+    else args->kvFloatType = header.kvFloatType;
+    if (args->shadowKvTypeExplicit) header.shadowKvType = args->shadowKvType;
+    else args->shadowKvType = header.shadowKvType;
+    // Same precedence for the PP activation precision. loadLlmHeader leaves it
+    // at F_32 unless the environment named one, so an unflagged run of a Q80
+    // weight model still ships FP32 activations.
+    if (args->ppFloatTypeExplicit) header.ppFloatType = args->ppFloatType;
+    else args->ppFloatType = header.ppFloatType;
+    // The dynamic flag rides with the precision: a run that asked for dynamic
+    // has F_Q80 here (so X_PP exists) and the bootstrap/env round-trip keeps
+    // the flag, so the flag and the pipe can never disagree.
+    if (args->ppFloatTypeExplicit) header.ppDynamicMode = args->ppDynamicMode;
+    else args->ppDynamicMode = header.ppDynamicMode;
+    g_runtimePrimaryKvType = header.kvFloatType;
+    g_runtimeShadowKvType = header.shadowKvType;
+    if (header.kvFloatType != F_32 || header.shadowKvType != F_32) {
+        std::printf("💡 [kv-precision] primary=%s shadow=%s\n",
+            floatTypeToString(header.kvFloatType), floatTypeToString(header.shadowKvType));
+        std::fflush(stdout);
+    }
+    // PP activation precision. Printed whenever the run has a pipeline (so the
+    // byte counts are meaningful) or the wire format is not plain FP32.
+    if (header.ppDynamicMode) {
+        const NnSize q80BytesPerTok = getBytes(F_Q80, header.dim);
+        const NnSize fp32BytesPerTok = getBytes(F_32, header.dim);
+        std::printf("💡 [pp-precision] activation=dynamic(f32<->q80) wire_bytes_per_tok=%zu..%zu "
+                    "fp32_bytes_per_tok=%zu ratio=%.4f..1.0000\n",
+            (size_t)q80BytesPerTok,
+            (size_t)fp32BytesPerTok,
+            (size_t)fp32BytesPerTok,
+            fp32BytesPerTok > 0u ? (double)q80BytesPerTok / (double)fp32BytesPerTok : 0.0);
+        std::fflush(stdout);
+    } else if (header.ppFloatType != F_32 || nNodes > 1u) {
+        const NnSize wireBytesPerTok = getBytes(header.ppFloatType, header.dim);
+        const NnSize fp32BytesPerTok = getBytes(F_32, header.dim);
+        std::printf("💡 [pp-precision] activation=%s wire_bytes_per_tok=%zu fp32_bytes_per_tok=%zu ratio=%.4f\n",
+            floatTypeToString(header.ppFloatType),
+            (size_t)wireBytesPerTok,
+            (size_t)fp32BytesPerTok,
+            fp32BytesPerTok > 0u ? (double)wireBytesPerTok / (double)fp32BytesPerTok : 0.0);
+        std::fflush(stdout);
+    }
+    if (header.shadowKvType != F_32 && !args->enableStageFullWeights) {
+        // The shadow cache only exists as a redundant boundary copy, and those
+        // are built only in full-residency mode.
+        std::printf("⚠️  [kv-precision] shadow %s requested without --enable-stage-full-weights; no shadow KV will be allocated\n",
+            floatTypeToString(header.shadowKvType));
+        std::fflush(stdout);
+    }
     EdgeVisorAblationConfig ablationConfig = edgevisorAblationConfigFromSources(
         args->edgevisorAblationConfigPath,
         args->shadowKvModeStr,
@@ -8150,9 +8592,17 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
         configWriter.writeToWorkers(&net.netConfig, net.nodeConfigs);
     }
 
+    // Sample free device memory before the devices allocate, so the
+    // [kv-memory] line can report what the allocation really cost.
+    g_kvFreeBytesBeforeAlloc = profileDeviceFreeBytes();
     std::vector<NnExecutorDevice> devices = resolveDevices(args, &net.netConfig, rootNodeConfig, &execution, planPtr.get());
     NnExecutor executor(&net.netConfig, rootNodeConfig, &devices, &execution, synchronizer.get(), profileEnabled);
+    enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "root", 0u);
     FailoverExecGuard failoverExecGuard(&executor);
+    {
+        const unsigned long long freeAfter = profileDeviceFreeBytes();
+        logKvMemory("root", 0u, rootNodeConfig, g_kvFreeBytesBeforeAlloc, freeAfter);
+    }
 
     // Load weights
     if (args->ratiosStr != nullptr) {
@@ -8238,36 +8688,48 @@ static void runInferenceAppBody(AppCliArgs *args, void (*handler)(AppInferenceCo
     // delivery probe: the token reached it before the hop died. Frames left
     // over from an earlier position do not count, so the probe also needs the
     // frame's own position, which only this layer can decode.
-    network->setPpDeliveryHaveHook(
-        [](void *ctx, NnUint downstreamNode, NnUint position) -> bool {
-            RootLlmInference *self = (RootLlmInference *)ctx;
-            return self != nullptr && self->ppHasQueuedFrameFor(downstreamNode, position);
-        },
-        &inference);
-    network->setPpFramePositionHook(
-        [](void *, NnUint, NnUint kind, const void *payload, NnSize payloadBytes, NnUint *position) -> bool {
-            if (position == nullptr || payload == nullptr) return false;
-            if (kind == LLM_WORKER_FRAME_SAMPLED_TOKEN && payloadBytes == sizeof(LlmSampledTokenPacket)) {
-                LlmSampledTokenPacket packet{};
-                std::memcpy(&packet, payload, sizeof(packet));
-                *position = packet.position;
-                return true;
-            }
-            if (kind == LLM_WORKER_FRAME_PROFILE && payloadBytes == sizeof(LlmPerfPacket)) {
-                LlmPerfPacket packet{};
-                std::memcpy(&packet, payload, sizeof(packet));
-                *position = packet.position;
-                return true;
-            }
-            return false;
-        },
-        nullptr);
+    //
+    // Both hooks exist for the delivery probe of a *hop*, so a single-node run
+    // (`--ratios 1@28`, plain single-machine inference) has no network object
+    // at all and must not touch it.
+    if (network != nullptr) {
+        network->setPpDeliveryHaveHook(
+            [](void *ctx, NnUint downstreamNode, NnUint position) -> bool {
+                RootLlmInference *self = (RootLlmInference *)ctx;
+                return self != nullptr && self->ppHasQueuedFrameFor(downstreamNode, position);
+            },
+            &inference);
+        network->setPpFramePositionHook(
+            [](void *, NnUint, NnUint kind, const void *payload, NnSize payloadBytes, NnUint *position) -> bool {
+                if (position == nullptr || payload == nullptr) return false;
+                if (kind == LLM_WORKER_FRAME_SAMPLED_TOKEN && payloadBytes == sizeof(LlmSampledTokenPacket)) {
+                    LlmSampledTokenPacket packet{};
+                    std::memcpy(&packet, payload, sizeof(packet));
+                    *position = packet.position;
+                    return true;
+                }
+                if (kind == LLM_WORKER_FRAME_PROFILE && payloadBytes == sizeof(LlmPerfPacket)) {
+                    LlmPerfPacket packet{};
+                    std::memcpy(&packet, payload, sizeof(packet));
+                    *position = packet.position;
+                    return true;
+                }
+                return false;
+            },
+            nullptr);
+    }
 
     refreshTerminalUi(args, planPtr.get(), header.nLayers, "pipeline set");
     handler(&context);
     g_joinNet = nullptr;
 
     inference.finish();
+    logKvSummary("root", 0u, executor, args->benchmark);
+    // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
+    executor.logKvPerf();
+    // PP activation traffic + activation wire format. [pp-comm] prints for any
+    // PP run; [pp-perf] only when PP (or KV) op timing was asked for.
+    logPpCommSummary("root", 0u, executor, network, &net.netConfig);
     edgevisorIoProbeFlush("root-inference");
 }
 
@@ -8820,12 +9282,18 @@ void maybeRejoinDroppedDevice(AppInferenceContext *context, NnUint position) {
     }
 
     if (g_dropped.rejoinPhase == REJOIN_WEIGHTS) {
+        // Wait for the joining worker's "weights loaded" ack without ever
+        // consuming a byte that is not that ack. The other stages keep
+        // decoding during the reload, so their stage-speed frames arrive on
+        // these sockets first. Reading a fixed four bytes here used to eat a
+        // frame header whenever one was queued, after which every later frame
+        // read saw "Invalid worker frame magic or version" and the run died
+        // right after the rejoin. tryConsumeAck() only consumes a real ACK
+        // word, so anything else stays in the stream for its own reader.
         bool ready = false;
         try {
-            NnUint ack = 0u;
-            if (!network->tryPeekWithMaxAttempts(workerIndex, &ack, sizeof(ack), 1ul)) return;
-            network->readAck(workerIndex);
-            ready = true;
+            skipWorkerFrames(network, workerIndex);
+            ready = network->tryConsumeAck(workerIndex);
         } catch (const std::exception &err) {
             std::printf("⚠️  [pool] weight ack failed for %s:%d: %s\n", host, port, err.what());
             std::fflush(stdout);
@@ -8914,12 +9382,18 @@ void maybeRejoinDroppedDevice(AppInferenceContext *context, NnUint position) {
             }
         }
         if (context->executor != nullptr) {
+            // The neighbours give their temporary copies back to the returning
+            // device. Those copies had been promoted to the primary precision
+            // to run as executing layers, so they are rolled back to the cheap
+            // shadow precision here; only "red_*" buffers are touched.
             for (NnUint layer = g_dropped.frontBegin; layer < g_dropped.frontEnd; ++layer) {
                 context->executor->setPrimaryLayerEnabled(layer, false);
+                demoteRuntimeShadowLayer(context->executor, layer);
                 context->executor->setRedundantLayerEnabled(layer, false);
             }
             for (NnUint layer = g_dropped.backBegin; layer < g_dropped.backEnd; ++layer) {
                 context->executor->setPrimaryLayerEnabled(layer, false);
+                demoteRuntimeShadowLayer(context->executor, layer);
                 context->executor->setRedundantLayerEnabled(layer, false);
             }
         }
@@ -9056,6 +9530,39 @@ void runWorkerApp(AppCliArgs *args) {
         NnUint samplerVocabSize = 0u;
         const NnUint bootMaxSeqLen = boot.maxSeqLen;
         const NnFloatType bootSyncType = (NnFloatType)boot.syncType;
+        // Mixed-precision KV travels in the bootstrap so the worker builds and
+        // loads the same cache shapes the root wrote. Export it into the
+        // environment: the worker reloads its LlmHeader several times below
+        // (plan sizing, temp net for weight loading) and every one of those
+        // loads must agree on the KV precision.
+        const NnFloatType bootKvFloatType = boot.kvFloatType == (NnUint)F_32 || boot.kvFloatType == (NnUint)F_Q4_KV
+            ? (NnFloatType)boot.kvFloatType : F_32;
+        const NnFloatType bootShadowKvType = boot.shadowKvType == (NnUint)F_32 || boot.shadowKvType == (NnUint)F_Q4_KV ||
+                boot.shadowKvType == (NnUint)F_Q2_KV
+            ? (NnFloatType)boot.shadowKvType : F_32;
+        args->kvFloatType = bootKvFloatType;
+        args->shadowKvType = bootShadowKvType;
+        args->kvFloatTypeExplicit = bootKvFloatType != F_32;
+        args->shadowKvTypeExplicit = bootShadowKvType != F_32;
+        if (bootKvFloatType == F_32) unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
+        else setenv("EDGEVISOR_KV_FLOAT_TYPE", bootKvFloatType == F_Q4_KV ? "q4" : "f32", 1);
+        if (bootShadowKvType == F_32) unsetenv("EDGEVISOR_SHADOW_KV_TYPE");
+        else setenv("EDGEVISOR_SHADOW_KV_TYPE", bootShadowKvType == F_Q2_KV ? "q2" : "q4", 1);
+        g_runtimePrimaryKvType = bootKvFloatType;
+        g_runtimeShadowKvType = bootShadowKvType;
+        // PP activation precision travels with the graph, so the worker's
+        // header loads (plan sizing, temp net, final net) all agree with the
+        // root. Only f32/q80 are valid here; anything else falls back to FP32,
+        // which is the pre-Q80 behaviour. A dynamic run is F_Q80 *plus* the
+        // flag, and its workers re-read the two-cast graph from
+        // EDGEVISOR_PP_FLOAT_TYPE=dynamic.
+        const NnFloatType bootPpFloatType = boot.ppFloatType == (NnUint)F_Q80 ? F_Q80 : F_32;
+        const bool bootPpDynamicMode = boot.ppDynamicMode != 0u && boot.ppFloatType == (NnUint)F_Q80;
+        args->ppFloatType = bootPpFloatType;
+        args->ppDynamicMode = bootPpDynamicMode;
+        args->ppFloatTypeExplicit = bootPpFloatType != F_32 || bootPpDynamicMode;
+        if (bootPpFloatType == F_32) unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+        else setenv("EDGEVISOR_PP_FLOAT_TYPE", bootPpDynamicMode ? "dynamic" : "q80", 1);
         const bool bootBenchmarkEnabled = boot.benchmarkEnabled != 0u;
         const bool bootEnablePlanBarrier = boot.enablePlanBarrier != 0u;
         const bool bootEnableStageFullWeights = boot.enableStageFullWeights != 0u;
@@ -9090,6 +9597,9 @@ void runWorkerApp(AppCliArgs *args) {
         args->applyBackendThreadDefaults();
         if (args->nThreads != previousThreads) printSelectedDevice(args);
         publishProfileRuntime(profileBackendFor(args->backend), args->gpuIndex, args->nThreads);
+        // Sample free device memory before the executor devices allocate, so
+        // the [kv-memory] line can report what the allocation really cost.
+        g_kvFreeBytesBeforeAlloc = profileDeviceFreeBytes();
 
         // Set enable plan barrier flag from bootstrap packet
         setEnablePlanBarrier(bootEnablePlanBarrier);
@@ -9161,6 +9671,9 @@ void runWorkerApp(AppCliArgs *args) {
 
         autoTuneThreads(args, planPtr.get(), nodeConfig.nodeIndex, netConfig.nNodes);
         NnNetExecution execution(args->nThreads, &netConfig);
+        // Sample free device memory before the devices allocate, so the
+        // [kv-memory] line can report what the allocation really cost.
+        g_kvFreeBytesBeforeAlloc = profileDeviceFreeBytes();
         std::vector<NnExecutorDevice> devices = resolveDevices(args, &netConfig, &nodeConfig, &execution, planPtr.get());
         
         // Initialize Synchronizer with Plan
@@ -9171,7 +9684,12 @@ void runWorkerApp(AppCliArgs *args) {
         // Worker CLI --benchmark is no longer required.
         const bool profileEnabled = bootBenchmarkEnabled;
         NnExecutor executor(&netConfig, &nodeConfig, &devices, &execution, &synchronizer, profileEnabled);
+        enableNetworkPpDynamicMode(network, executor, args->ppDynamicMode, "worker", nodeConfig.nodeIndex);
         FailoverExecGuard failoverExecGuard(&executor);
+        {
+            const unsigned long long freeAfter = profileDeviceFreeBytes();
+            logKvMemory("worker", nodeConfig.nodeIndex, &nodeConfig, g_kvFreeBytesBeforeAlloc, freeAfter);
+        }
 
         if (useLocalLoading) {
             // [Local Loading Mode]
@@ -9305,8 +9823,14 @@ void runWorkerApp(AppCliArgs *args) {
                                     (unsigned)pkt.layerBegin, (unsigned)pkt.layerEnd);
                             }
                         } else if (pkt.op == LLM_DEVICE_JOIN_DISABLE && pkt.workerIndex == nodeConfig.nodeIndex) {
+                            // These were takeover copies for a device that is
+                            // rejoining; they stop executing here, so roll them
+                            // back to the shadow precision. A layer this stage
+                            // owns as primary is left alone (only "red_*"
+                            // buffers are converted).
                             for (NnUint layer = pkt.layerBegin; layer < pkt.layerEnd; ++layer) {
                                 executor.setPrimaryLayerEnabled(layer, false);
+                                demoteRuntimeShadowLayer(&executor, layer);
                                 executor.setRedundantLayerEnabled(layer, false);
                             }
                             std::printf("🧩 [pool] node=%u dropped layers=[%u,%u)\n",
@@ -9409,6 +9933,20 @@ void runWorkerApp(AppCliArgs *args) {
                     }
                     if (localIsSourceStage) {
                         executor.setPrimaryLayerEnabled(switchPkt.boundaryLayer, false);
+                        // Only a layer this stage took over earlier holds a
+                        // "red_*" cache that was promoted to the primary
+                        // precision. A layer inside the stage's own range is
+                        // its primary layer, and rolling that spare down would
+                        // be pointless at best, so leave it alone.
+                        {
+                            const NnStageConfig *ownStage = planPtr != nullptr
+                                ? findStageForNodeLocal(planPtr.get(), nodeConfig.nodeIndex) : nullptr;
+                            const bool layerInOwnRange = ownStage != nullptr &&
+                                switchPkt.boundaryLayer >= ownStage->startLayer &&
+                                switchPkt.boundaryLayer < ownStage->endLayer;
+                            if (!layerInOwnRange)
+                                demoteRuntimeShadowLayer(&executor, switchPkt.boundaryLayer);
+                        }
                         executor.setRedundantLayerEnabled(switchPkt.boundaryLayer, false);
                         if ((switchPkt.reserved0 & LLM_LAYER_SWITCH_STAGE_BYPASS) != 0u) {
                             // Only the ejected/source stage disables PP sync. A target
@@ -9464,7 +10002,9 @@ void runWorkerApp(AppCliArgs *args) {
                         // -- there is no primary segment for a layer this stage never
                         // owned. So the redundant copy must stay enabled: it is the
                         // execution path now, not a spare. Disabling it here would
-                        // silently drop the layer from the pipeline.
+                        // silently drop the layer from the pipeline, and it has to
+                        // carry the primary KV precision from the first token on.
+                        promoteRuntimeShadowLayer(&executor, switchPkt.boundaryLayer);
                         executor.setRedundantLayerEnabled(switchPkt.boundaryLayer, true);
                         std::printf("🔁 [worker-switch] node=%u promote shadow layer=%u to executing copy\n",
                             (unsigned)nodeConfig.nodeIndex,
@@ -9710,6 +10250,12 @@ void runWorkerApp(AppCliArgs *args) {
             }
         }
         edgevisorIoProbeFlush("worker-session");
+        logKvSummary("worker", nodeConfig.nodeIndex, executor, bootBenchmarkEnabled);
+        // Exact KV op timing, printed only when EDGEVISOR_KV_OP_TIMING was set.
+        executor.logKvPerf();
+        // PP activation traffic for this worker's hop, plus [pp-perf] when the
+        // PP (or KV) op timing switch was exported to it.
+        logPpCommSummary("worker", nodeConfig.nodeIndex, executor, network, &netConfig);
         } catch (const std::exception &e) {
             std::printf("🚨 Worker session ended: %s\n", e.what());
             std::fflush(stdout);

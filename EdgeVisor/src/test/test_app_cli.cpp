@@ -153,6 +153,8 @@ static void testPpStageInsertReaffirm() {
 
 int main() {
     unsetenv("EDGEVISOR_BUBBLE_SHADOW_KV");
+    unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
+    unsetenv("EDGEVISOR_SHADOW_KV_TYPE");
     testReservedMigrationAdmission();
     testPpStageInsertReaffirm();
     {
@@ -675,6 +677,229 @@ int main() {
     assert(rejectsEnvironmentMaxPpLayerMove("garbage"));
     assert(rejectsEnvironmentMaxPpLayerMove("4junk"));
     assert(rejectsEnvironmentMaxPpLayerMove(""));
+
+    // Mixed-precision KV CLI. The primary cache may be f32 or q4; the shadow
+    // cache may be f32, q4 or q2. Anything else is rejected rather than
+    // silently falling back, because the graph's buffer sizes depend on this
+    // value.
+    {
+        char program[] = "edgevisor", action[] = "inference", kvFlag[] = "--kv-float-type", shadowFlag[] = "--shadow-kv-type";
+        char *defaults[] = {program, action};
+        AppCliArgs args = parseArgs(2, defaults);
+        assert(args.kvFloatType == F_32 && args.shadowKvType == F_32);
+        assert(!args.kvFloatTypeExplicit && !args.shadowKvTypeExplicit);
+
+        for (const char *text : {"f32", "fp32"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, kvFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.kvFloatType == F_32 && args.kvFloatTypeExplicit);
+        }
+        for (const char *text : {"q4", "q4_kv"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, kvFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.kvFloatType == F_Q4_KV && args.kvFloatTypeExplicit);
+        }
+        // The shadow cache accepts the cheap Q2 copy and the Q4 one, so a run
+        // can keep the spare at the same precision as the primary cache.
+        for (const char *text : {"q2", "q2_kv"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, shadowFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.shadowKvType == F_Q2_KV && args.shadowKvTypeExplicit);
+        }
+        for (const char *text : {"q4", "q4_kv"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, shadowFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.shadowKvType == F_Q4_KV && args.shadowKvTypeExplicit);
+            // A shadow precision never leaks into the primary field.
+            assert(args.kvFloatType == F_32 && !args.kvFloatTypeExplicit);
+        }
+        {
+            char value[] = "f32";
+            char *argv[] = {program, action, shadowFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.shadowKvType == F_32 && args.shadowKvTypeExplicit);
+        }
+        // Both flags together, which is how a real mixed-precision run starts.
+        {
+            char q4[] = "q4", q2[] = "q2";
+            char *argv[] = {program, action, kvFlag, q4, shadowFlag, q2};
+            args = parseArgs(6, argv);
+            assert(args.kvFloatType == F_Q4_KV && args.shadowKvType == F_Q2_KV);
+            assert(args.kvFloatTypeExplicit && args.shadowKvTypeExplicit);
+        }
+        // A primary cache never quantizes to Q2: Q2 is only the precision a
+        // takeover promotes *away* from, so the primary flag must fail at parse
+        // time rather than build a cache nothing can promote into.
+        for (const char *text : {"q2", "q2_kv", "q40", "q80", "f16", "", "Q4"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, kvFlag, value};
+            bool rejected = false;
+            try { (void)parseArgs(4, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+        for (const char *text : {"q40", "q80", "f16", "", "Q2", "Q4", "q4_kv_junk"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, shadowFlag, value};
+            bool rejected = false;
+            try { (void)parseArgs(4, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+    }
+
+    // The environment forms behave like the flags, including the rejection.
+    {
+        char program[] = "edgevisor", action[] = "inference";
+        char *defaults[] = {program, action};
+        setenv("EDGEVISOR_KV_FLOAT_TYPE", "q4", 1);
+        setenv("EDGEVISOR_SHADOW_KV_TYPE", "q2", 1);
+        AppCliArgs args = parseArgs(2, defaults);
+        assert(args.kvFloatType == F_Q4_KV && args.shadowKvType == F_Q2_KV);
+        assert(args.kvFloatTypeExplicit && args.shadowKvTypeExplicit);
+
+        // A Q4 shadow is the same precision as a Q4 primary and is accepted.
+        setenv("EDGEVISOR_SHADOW_KV_TYPE", "q4", 1);
+        args = parseArgs(2, defaults);
+        assert(args.kvFloatType == F_Q4_KV && args.shadowKvType == F_Q4_KV);
+        assert(args.shadowKvTypeExplicit);
+
+        setenv("EDGEVISOR_KV_FLOAT_TYPE", "q2", 1); // a primary cache cannot be Q2
+        bool rejected = false;
+        try { (void)parseArgs(2, defaults); } catch (...) { rejected = true; }
+        assert(rejected);
+
+        setenv("EDGEVISOR_KV_FLOAT_TYPE", "garbage", 1);
+        rejected = false;
+        try { (void)parseArgs(2, defaults); } catch (...) { rejected = true; }
+        assert(rejected);
+
+        unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
+        setenv("EDGEVISOR_SHADOW_KV_TYPE", "q80", 1); // not a KV precision
+        rejected = false;
+        try { (void)parseArgs(2, defaults); } catch (...) { rejected = true; }
+        assert(rejected);
+        unsetenv("EDGEVISOR_SHADOW_KV_TYPE");
+
+        // An unset (or empty) environment leaves the FP32 default in place.
+        args = parseArgs(2, defaults);
+        assert(args.kvFloatType == F_32 && args.shadowKvType == F_32);
+        assert(!args.kvFloatTypeExplicit && !args.shadowKvTypeExplicit);
+        setenv("EDGEVISOR_KV_FLOAT_TYPE", "", 1);
+        args = parseArgs(2, defaults);
+        assert(args.kvFloatType == F_32 && !args.kvFloatTypeExplicit);
+        unsetenv("EDGEVISOR_KV_FLOAT_TYPE");
+    }
+
+    // PP activation precision CLI. Only f32/q80 are activation wire formats;
+    // "dynamic"/"auto" are a *mode* over the q80 graph (both casts exist and
+    // the transport picks one per token); the KV aliases (q4/q2) and the
+    // container types (q40/f16) must be rejected instead of silently falling
+    // back, because the graph's X_PP pipe and the pp_cast_in segment only exist
+    // for Q80.
+    {
+        char program[] = "edgevisor", action[] = "inference", ppFlag[] = "--pp-float-type";
+        char *defaults[] = {program, action};
+        AppCliArgs args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32);
+        assert(!args.ppFloatTypeExplicit);
+        assert(!args.ppDynamicMode);
+
+        for (const char *text : {"f32", "fp32"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_32 && args.ppFloatTypeExplicit);
+            assert(!args.ppDynamicMode);
+        }
+        for (const char *text : {"q80", "q8"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+            assert(!args.ppDynamicMode);
+        }
+        // dynamic/auto resolve to the Q80 graph so X_PP is allocated and the
+        // 32-alignment guard applies, with the runtime switch turned on.
+        for (const char *text : {"dynamic", "auto"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+            assert(args.ppDynamicMode);
+        }
+        // A PP precision does not leak into the KV or TP fields.
+        {
+            char value[] = "q80";
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.kvFloatType == F_32 && args.shadowKvType == F_32);
+            assert(!args.kvFloatTypeExplicit && !args.shadowKvTypeExplicit);
+        }
+        for (const char *text : {"q4", "q4_kv", "q2", "q2_kv", "q40", "f16", "", "Q80", "q80junk",
+                                  "Dynamic", "DYNAMIC", "auto ", "dyn"}) {
+            char value[16]; std::snprintf(value, sizeof(value), "%s", text);
+            char *argv[] = {program, action, ppFlag, value};
+            bool rejected = false;
+            try { (void)parseArgs(4, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+        // A missing value is a usage error, not an implicit f32.
+        {
+            char *argv[] = {program, action, ppFlag};
+            bool rejected = false;
+            try { (void)parseArgs(3, argv); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+
+        // The environment form behaves the same way, and an unset or empty
+        // environment leaves F_32 in place.
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "q80", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+        assert(!args.ppDynamicMode);
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "dynamic", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+        assert(args.ppDynamicMode);
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "auto", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_Q80 && args.ppDynamicMode);
+        // An explicit flag wins over the environment, including the mode bit:
+        // a static flag must clear a dynamic environment, or the graph would
+        // keep the second cast the run did not ask for.
+        {
+            char value[] = "f32";
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_32 && args.ppFloatTypeExplicit);
+            assert(!args.ppDynamicMode);
+        }
+        {
+            char value[] = "q80";
+            char *argv[] = {program, action, ppFlag, value};
+            args = parseArgs(4, argv);
+            assert(args.ppFloatType == F_Q80 && args.ppFloatTypeExplicit);
+            assert(!args.ppDynamicMode);
+        }
+        for (const char *text : {"q4", "q2", "f16", "garbage", "Q80"}) {
+            setenv("EDGEVISOR_PP_FLOAT_TYPE", text, 1);
+            bool rejected = false;
+            try { (void)parseArgs(2, defaults); } catch (...) { rejected = true; }
+            assert(rejected);
+        }
+        unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32 && !args.ppFloatTypeExplicit);
+        assert(!args.ppDynamicMode);
+        setenv("EDGEVISOR_PP_FLOAT_TYPE", "", 1);
+        args = parseArgs(2, defaults);
+        assert(args.ppFloatType == F_32 && !args.ppFloatTypeExplicit);
+        assert(!args.ppDynamicMode);
+        unsetenv("EDGEVISOR_PP_FLOAT_TYPE");
+    }
 
     return 0;
 }

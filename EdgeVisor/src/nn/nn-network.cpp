@@ -427,6 +427,32 @@ static NnPpFailoverFn g_ppFailover = nullptr;
 static const NnStageConfig *ppStageForNode(const NnUnevenPartitionPlan *plan, NnUint myNodeIndex, NnUint *stageSlot);
 static void sendPpToNext(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, NnSize nBytes, const NnUnevenPartitionPlan *plan);
 
+// --pp-float-type dynamic. The sender frames the payload it decided on and the
+// receiver reads the header back; nothing here runs for a static f32/q80 graph.
+static bool sendPpDynamic(NnNetwork *network, NnUint myNodeIndex, const NnUnevenPartitionPlan *plan) {
+    NnUint slot = 0u;
+    const NnStageConfig *myStage = ppStageForNode(plan, myNodeIndex, &slot);
+    if (myStage == nullptr || myStage->rootNodeIndex != myNodeIndex) return true;
+    if (!network->ppDynamicPipesReady()) return false;
+    const NnUint nextStageIndex = getPpNextStageIndex(plan, slot);
+    if (nextStageIndex == (NnUint)-1 || nextStageIndex >= plan->nStages) return true;
+    network->sendPpDynamicToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex,
+                                 network->getCurrentPosition(), nullptr, 0u, nullptr, 0u);
+    return true;
+}
+
+static bool recvPpDynamic(NnNetwork *network, NnUint myNodeIndex, const NnUnevenPartitionPlan *plan) {
+    NnUint slot = 0u;
+    const NnStageConfig *myStage = ppStageForNode(plan, myNodeIndex, &slot);
+    if (myStage == nullptr || myStage->rootNodeIndex != myNodeIndex) return true;
+    if (!network->ppDynamicPipesReady()) return false;
+    const NnUint prevStageIndex = getPpPrevStageIndex(plan, slot);
+    if (prevStageIndex == (NnUint)-1 || prevStageIndex >= plan->nStages) return true;
+    network->recvPpDynamicFromNode(plan->stages[prevStageIndex].rootNodeIndex, myNodeIndex,
+                                   nullptr, 0u, nullptr, 0u);
+    return true;
+}
+
 void nnSetAcceptTimeoutMs(int timeoutMs) {
     g_acceptTimeoutMs = timeoutMs;
 }
@@ -2197,7 +2223,16 @@ void NnNetwork::getStats(NnSize *sentBytes, NnSize *recvBytes) {
         *sentBytes += this->sentBytes[i];
         *recvBytes += this->recvBytes[i];
     }
-    resetStats();
+    // Only the per-interval byte counters are reset here. This is called from
+    // the per-token progress path, and the PP activation counters describe the
+    // whole session: [pp-comm] and [pp-dynamic-summary] read them at teardown.
+    // Resetting them here made every PP session report send_calls=0.
+    // resetPpCommStats() is still available for a caller that really wants a
+    // fresh window.
+    for (NnUint i = 0; i < nSockets; i++) {
+        sentBytes[i] = 0;
+        recvBytes[i] = 0;
+    }
     if (commProfileEnabled) {
         NnCommProfileStats stats = getCommProfileStats();
         printCommProfile("delta", stats, true);
@@ -2210,6 +2245,7 @@ void NnNetwork::resetStats() {
         sentBytes[i] = 0;
         recvBytes[i] = 0;
     }
+    resetPpCommStats();
 }
 
 int NnNetwork::getSocketIndexForNode(NnUint targetNodeIndex, NnUint myNodeIndex, bool includeInactive) const {
@@ -2495,6 +2531,438 @@ void NnNetwork::saveLastPpActivation(const void *data, NnSize size) {
     lastPpActivation_.assign(bytes, bytes + size);
     lastPpLive_ = data;
     lastPpLiveBytes_ = size;
+}
+
+// ============================================================================
+// Real-time bandwidth-adaptive PP activation (--pp-float-type dynamic)
+// ============================================================================
+
+static double ppDynamicEnvDouble(const char *name, double fallback) {
+    const char *v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return fallback;
+    char *end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(v, &end);
+    if (errno != 0 || end == v || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0) return fallback;
+    return parsed;
+}
+
+// "pos:mbps,pos:mbps,...", sorted by position on load. A malformed element is
+// dropped rather than aborting a run: the schedule is a test hook.
+static void ppParseSimLinkSchedule(const char *text, std::vector<NnUint> *pos, std::vector<double> *mbps) {
+    pos->clear();
+    mbps->clear();
+    if (text == nullptr || text[0] == '\0') return;
+    std::string s(text);
+    size_t start = 0u;
+    while (start < s.size()) {
+        size_t end = s.find(',', start);
+        if (end == std::string::npos) end = s.size();
+        const std::string item = s.substr(start, end - start);
+        start = end + 1u;
+        const size_t colon = item.find(':');
+        if (colon == std::string::npos) continue;
+        char *endPos = nullptr;
+        char *endRate = nullptr;
+        const std::string posText = item.substr(0u, colon);
+        const std::string rateText = item.substr(colon + 1u);
+        const long parsedPos = std::strtol(posText.c_str(), &endPos, 10);
+        const double parsedRate = std::strtod(rateText.c_str(), &endRate);
+        if (endPos == posText.c_str() || *endPos != '\0' || parsedPos < 0) continue;
+        if (endRate == rateText.c_str() || *endRate != '\0' || !std::isfinite(parsedRate) || parsedRate <= 0.0) continue;
+        // Keep the schedule ordered so a position lookup is a simple scan.
+        size_t at = 0u;
+        while (at < pos->size() && (*pos)[at] <= (NnUint)parsedPos) at += 1u;
+        pos->insert(pos->begin() + (std::ptrdiff_t)at, (NnUint)parsedPos);
+        mbps->insert(mbps->begin() + (std::ptrdiff_t)at, parsedRate);
+    }
+}
+
+void NnNetwork::setPpDynamicPipes(NnUint f32Pipe, NnUint q80Pipe, NnUint dim) {
+    if (ppDynamicReady_ && ppDynamicF32Pipe_ == f32Pipe && ppDynamicQ80Pipe_ == q80Pipe && ppDynamicDim_ == dim) return;
+    ppDynamicF32Pipe_ = f32Pipe;
+    ppDynamicQ80Pipe_ = q80Pipe;
+    ppDynamicDim_ = dim;
+    ppDynamicF32PerBatch_ = dim > 0u ? getBytes(F_32, dim) : 0u;
+    ppDynamicQ80PerBatch_ = dim > 0u ? getBytes(F_Q80, dim) : 0u;
+    ppDynamicReady_ = dim > 0u;
+}
+
+void NnNetwork::setPpDynamicPipesFromGraph(NnNetConfig *netConfig, NnNetExecution *execution) {
+    if (netConfig == nullptr) return;
+    NnUint xPipe = (NnUint)-1;
+    NnUint ppPipe = (NnUint)-1;
+    for (NnUint p = 0u; p < netConfig->nPipes; ++p) {
+        const char *name = netConfig->pipes[p].name;
+        if (name == nullptr) continue;
+        if (std::strcmp(name, "X") == 0) xPipe = p;
+        else if (std::strcmp(name, "X_PP") == 0) ppPipe = p;
+    }
+    if (xPipe == (NnUint)-1 || ppPipe == (NnUint)-1) return;
+    setPpDynamicPipes(xPipe, ppPipe, netConfig->pipes[xPipe].size.x);
+    if (execution != nullptr) ppDynamicExecution_ = execution;
+}
+
+// Sizes the two payloads for this token's batchSize. The pipes are per-row
+// slabs, so the payload is (per-row bytes) x (live batch size) -- the same
+// quantity the static handoff passes to sendToNode.
+bool NnNetwork::resolvePpDynamicBuffers(NnByte **f32Ptr, NnSize *f32Bytes,
+                                        NnByte **q80Ptr, NnSize *q80Bytes) {
+    if (!ppDynamicReady_ || ppDynamicExecution_ == nullptr) return false;
+    const NnUint batchSize = ppDynamicExecution_->batchSize;
+    if (batchSize == 0u) return false;
+    const NnUint nBatches = ppDynamicExecution_->nBatches > 0u ? ppDynamicExecution_->nBatches : batchSize;
+    if (ppDynamicF32Pipe_ >= ppDynamicExecution_->nPipes || ppDynamicQ80Pipe_ >= ppDynamicExecution_->nPipes) return false;
+    NnByte *f32 = ppDynamicExecution_->pipes[ppDynamicF32Pipe_];
+    NnByte *q80 = ppDynamicExecution_->pipes[ppDynamicQ80Pipe_];
+    if (f32 == nullptr || q80 == nullptr) return false;
+    // Per-row bytes scale down with the live batch, exactly like
+    // NnCudaBuffer::calcSliceSize / getBytes(pipeType, pipeSize.x).
+    const NnSize f32Row = ppDynamicF32PerBatch_;
+    const NnSize q80Row = ppDynamicQ80PerBatch_;
+    const NnSize rowCount = (ppDynamicDim_ > 0u) ? (NnSize)batchSize : 0u;
+    (void)nBatches;
+    if (f32Row == 0u || q80Row == 0u || rowCount == 0u) return false;
+    if (f32Ptr != nullptr) *f32Ptr = f32;
+    if (q80Ptr != nullptr) *q80Ptr = q80;
+    if (f32Bytes != nullptr) *f32Bytes = f32Row * rowCount;
+    if (q80Bytes != nullptr) *q80Bytes = q80Row * rowCount;
+    return true;
+}
+
+// Reads the kernel's own view of the connection: the rate it has actually been
+// delivering at (bytes/s, 0 until there is history) and the smoothed RTT (us).
+//
+// The delivery-rate field lives past the tcp_info prefix that <netinet/tcp.h>
+// exposes on this toolchain, and <linux/tcp.h> cannot be included alongside it
+// (both define struct tcphdr). The kernel's tcp_info layout is a stable ABI
+// that only ever appends fields, so the mirror below pins the two offsets this
+// code reads and static_asserts them.
+struct NnTcpInfoMirror {
+    std::uint8_t state;
+    std::uint8_t caState;
+    std::uint8_t retransmits;
+    std::uint8_t probes;
+    std::uint8_t backoff;
+    std::uint8_t options;
+    std::uint8_t sndRcvWscale;
+    std::uint8_t rateFlags;
+    std::uint32_t rto;
+    std::uint32_t ato;
+    std::uint32_t sndMss;
+    std::uint32_t rcvMss;
+    std::uint32_t unacked;
+    std::uint32_t sacked;
+    std::uint32_t lost;
+    std::uint32_t retrans;
+    std::uint32_t fackets;
+    std::uint32_t lastDataSent;
+    std::uint32_t lastAckSent;
+    std::uint32_t lastDataRecv;
+    std::uint32_t lastAckRecv;
+    std::uint32_t pmtu;
+    std::uint32_t rcvSsthresh;
+    std::uint32_t rtt;        // tcpi_rtt, microseconds
+    std::uint32_t rttvar;
+    std::uint32_t sndSsthresh;
+    std::uint32_t sndCwnd;
+    std::uint32_t advmss;
+    std::uint32_t reordering;
+    std::uint32_t rcvRtt;
+    std::uint32_t rcvSpace;
+    std::uint32_t totalRetrans;
+    std::uint64_t pacingRate;
+    std::uint64_t maxPacingRate;
+    std::uint64_t bytesAcked;
+    std::uint64_t bytesReceived;
+    std::uint32_t segsOut;
+    std::uint32_t segsIn;
+    std::uint32_t notsentBytes;
+    std::uint32_t minRtt;
+    std::uint32_t dataSegsIn;
+    std::uint32_t dataSegsOut;
+    std::uint64_t deliveryRate; // tcpi_delivery_rate, bytes/s
+    std::uint64_t busyTime;
+    std::uint64_t rwndLimited;
+    std::uint64_t sndbufLimited;
+};
+static_assert(offsetof(NnTcpInfoMirror, rtt) == 68, "tcp_info tcpi_rtt ABI drift");
+static_assert(offsetof(NnTcpInfoMirror, deliveryRate) == 160, "tcp_info tcpi_delivery_rate ABI drift");
+
+static void ppReadTcpInfo(int fd, double *deliveryRateBps, double *rttUs) {
+    if (deliveryRateBps != nullptr) *deliveryRateBps = 0.0;
+    if (rttUs != nullptr) *rttUs = 0.0;
+#if defined(__linux__)
+    if (fd < 0) return;
+    NnTcpInfoMirror info;
+    std::memset(&info, 0, sizeof(info));
+    socklen_t len = sizeof(info);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) return;
+    // The kernel fills as much of the struct as it knows about; a short read
+    // means this kernel predates the delivery-rate counter.
+    if (deliveryRateBps != nullptr && len >= (socklen_t)(offsetof(NnTcpInfoMirror, deliveryRate) + sizeof(info.deliveryRate))) {
+        *deliveryRateBps = (double)info.deliveryRate;
+    }
+    if (rttUs != nullptr && len >= (socklen_t)(offsetof(NnTcpInfoMirror, rtt) + sizeof(info.rtt))) {
+        *rttUs = (double)info.rtt;
+    }
+#else
+    (void)fd;
+#endif
+}
+
+// Reproducible bandwidth-drop experiments without root tc: when the schedule
+// names a rate for `position`, the write is chunked and paced so the measured
+// send duration really corresponds to that rate.
+static double ppSimLinkRateFor(const std::vector<NnUint> &positions,
+                               const std::vector<double> &rates, NnUint position) {
+    double rate = 0.0;
+    for (size_t i = 0u; i < positions.size() && i < rates.size(); ++i) {
+        if (positions[i] > position) break;
+        rate = rates[i];
+    }
+    return rate;
+}
+
+void NnNetwork::initPpDynamicConfig() {
+    if (ppDynamicConfigLoaded_) return;
+    ppDynamicConfigLoaded_ = true;
+    ppBwLowMbps_ = ppDynamicEnvDouble("EDGEVISOR_PP_DYNAMIC_BW_LOW_MBPS", 400.0);
+    ppBwHighMbps_ = ppDynamicEnvDouble("EDGEVISOR_PP_DYNAMIC_BW_HIGH_MBPS", 700.0);
+    if (ppBwHighMbps_ < ppBwLowMbps_) ppBwHighMbps_ = ppBwLowMbps_;
+
+    const char *initMode = std::getenv("EDGEVISOR_PP_DYNAMIC_INIT_MODE");
+    ppSendWireMode_ = (initMode != nullptr && (std::strcmp(initMode, "q80") == 0 || std::strcmp(initMode, "q8") == 0)) ? 1u : 0u;
+    lastRecvPpWireMode_ = ppSendWireMode_;
+
+    initPpSimLinkConfig();
+    // A dynamic run may reach its first send before any sync has run, so make
+    // sure the schedule is loaded here too. Both inits are idempotent.
+    ppSimLinkConfigured_ = !ppSimLinkPos_.empty();
+}
+
+// The simulated link is a property of the wire, not of the controller: a static
+// f32 / q80 run has to be paced by the same schedule as a dynamic one, or a
+// bandwidth-drop experiment would compare three different links. Loaded lazily
+// on the first PP send, so a run with no schedule set pays one bool check.
+void NnNetwork::initPpSimLinkConfig() {
+    if (ppSimLinkConfigLoaded_) return;
+    ppSimLinkConfigLoaded_ = true;
+    const char *sched = std::getenv("EDGEVISOR_PP_SIM_LINK_SCHEDULE");
+    ppParseSimLinkSchedule(sched, &ppSimLinkPos_, &ppSimLinkMbps_);
+    ppSimLinkConfigured_ = !ppSimLinkPos_.empty();
+}
+
+// The one write path for a PP activation, shared by the static f32 / q80 graph
+// and the dynamic one. Without a schedule this is exactly the old single
+// write(); with one it chunks the payload and sleeps so the transfer really
+// takes payloadBytes / rate seconds, which is how a bandwidth-drop experiment
+// runs without root tc. Throws NnPeerOfflineException on a dead socket, with
+// the same message sendToNode() uses.
+void NnNetwork::writePacedToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                                 NnSize nBytes, NnUint position) {
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    const int socketIndex = getSocketIndexForNode(targetNodeIndex, myNodeIndex);
+    if (socketIndex < 0) {
+        if (targetNodeIndex == myNodeIndex) return;
+        throw NnPeerOfflineException(targetNodeIndex, "Socket offline");
+    }
+    const double simMbps = ppSimLinkConfigured_
+        ? ppSimLinkRateFor(ppSimLinkPos_, ppSimLinkMbps_, position) : 0.0;
+    if (simMbps <= 0.0 || nBytes == 0u) {
+        write((NnUint)socketIndex, data, nBytes);
+        return;
+    }
+    // Pacing at `simMbps` is what models the link: the measured duration of the
+    // write is then a real bandwidth sample instead of the host's memcpy speed.
+    const NnByte *bytes = (const NnByte *)data;
+    const double bytesPerSec = simMbps * 1.0e6 / 8.0;
+    const NnSize chunkBytes = 4096u;
+    NnSize off = 0u;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (off < nBytes) {
+        const NnSize n = std::min<NnSize>(chunkBytes, nBytes - off);
+        write((NnUint)socketIndex, bytes + off, n);
+        off += n;
+        const double targetSec = (double)off / bytesPerSec;
+        const double elapsedSec = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (targetSec > elapsedSec) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(targetSec - elapsedSec));
+        }
+    }
+}
+
+// Static f32 / q80 PP handoff. Before EDGEVISOR_PP_SIM_LINK_SCHEDULE existed
+// this was sendToNode() and nothing else; a run without a schedule still takes
+// exactly that branch.
+void NnNetwork::sendPpStaticToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                                   NnSize size, NnUint position) {
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    if (!ppSimLinkConfigured_) {
+        sendToNode(targetNodeIndex, myNodeIndex, data, size);
+        return;
+    }
+    writePacedToNode(targetNodeIndex, myNodeIndex, data, size, position);
+#ifndef _WIN32
+    // sendToNode() makes this same call after a plain write. A paced write has
+    // just waited milliseconds, so the reset is even more likely to be visible:
+    // check it here rather than discovering it on the next token.
+    if (targetNodeIndex != myNodeIndex && peerLooksOffline(targetNodeIndex)) {
+        deactivateNode(targetNodeIndex, 0u);
+        if (ppResolveDeadNextHop(ppPlan_, myNodeIndex, targetNodeIndex)) return;
+        throw NnPeerOfflineException(targetNodeIndex,
+            "PP delivery is ambiguous after a buffered send; restart required");
+    }
+#endif
+}
+
+NnUint NnNetwork::decideNextPpSendMode(NnUint position) {
+    if (!ppDynamicEnabled_) return ppSendWireMode_;
+    if (!ppDynamicReady_) return ppSendWireMode_;
+    // The token's cast choice and its send must agree, so this is a pure latch:
+    // every sample this token produces is folded in by notePpSendSample right
+    // after the write, and only then can the mode move.
+    (void)position;
+    return ppSendWireMode_;
+}
+
+NnUint NnNetwork::notePpSendSample(NnUint position, NnUint wireKind, NnSize wireBytes,
+                                  double elapsedUs, double deliveryRateBps, double rttUs,
+                                  double simulatedMbps) {
+    if (!ppDynamicEnabled_) return ppSendWireMode_;
+    ppDynamicSamples_ += 1u;
+    ppLastRttUs_ = rttUs;
+    if (wireKind == 0u) {
+        ppDynamicF32Sends_ += 1u;
+        ppDynamicF32WireBytes_ += (unsigned long long)wireBytes;
+    } else {
+        ppDynamicQ80Sends_ += 1u;
+        ppDynamicQ80WireBytes_ += (unsigned long long)wireBytes;
+    }
+
+    // Two independent measurements, both in Mbps:
+    //  - the wall-clock send rate, which includes every queueing delay the
+    //    socket and the peer's receive window impose, and
+    //  - TCP_INFO's tcpi_delivery_rate, which is the rate the kernel has
+    //    actually been delivering at (0 until the connection has history).
+    // The sample is the lower of the two that is available: an over-estimate is
+    // what would push a saturated link back to F32, so the pessimistic number
+    // is the one that keeps the format honest.
+    double wallMbps = 0.0;
+    if (elapsedUs > 0.0 && wireBytes > 0u) {
+        wallMbps = ((double)wireBytes * 8.0) / (elapsedUs * 1.0e-6) / 1.0e6;
+    }
+    double tcpMbps = 0.0;
+    if (deliveryRateBps > 0.0) tcpMbps = deliveryRateBps * 8.0 / 1.0e6;
+
+    double sampleMbps = 0.0;
+    if (simulatedMbps > 0.0) {
+        // A simulated link states its own rate; re-measuring the paced write
+        // would only add the scheduler's jitter on top of it.
+        sampleMbps = simulatedMbps;
+    } else if (wallMbps > 0.0 && tcpMbps > 0.0) sampleMbps = std::min(wallMbps, tcpMbps);
+    else if (wallMbps > 0.0) sampleMbps = wallMbps;
+    else if (tcpMbps > 0.0) sampleMbps = tcpMbps;
+
+    if (sampleMbps <= 0.0) return ppSendWireMode_;
+    ppLastSampleMbps_ = sampleMbps;
+
+    // EDGEVISOR_PP_DYNAMIC_TRACE=1 prints every sample, not just the
+    // transitions. Off by default: one getenv on the first sample only.
+    static const bool dynamicTrace = envFlagEnabled("EDGEVISOR_PP_DYNAMIC_TRACE");
+    if (dynamicTrace) {
+        std::printf("[pp-dynamic-sample] pos=%u wire=%s wall_mbps=%.1f tcp_mbps=%.1f sim_mbps=%.1f "
+                    "sample_mbps=%.1f bytes=%zu elapsed_us=%.1f rtt_us=%.0f\n",
+            (unsigned)position,
+            wireKind == 0u ? "F32" : "Q80",
+            wallMbps,
+            tcpMbps,
+            simulatedMbps,
+            sampleMbps,
+            (size_t)wireBytes,
+            elapsedUs,
+            rttUs);
+        std::fflush(stdout);
+    }
+
+    static const double alpha = 0.35;
+    ppBwEwmaMbps_ = (ppBwEwmaMbps_ <= 0.0) ? sampleMbps : (alpha * sampleMbps + (1.0 - alpha) * ppBwEwmaMbps_);
+
+    const NnUint before = ppSendWireMode_;
+    NnUint after = before;
+    // A sample far below the low watermark is a cliff, not a slow drift: go to
+    // Q80 immediately instead of waiting for the EWMA to catch up.
+    const bool cliff = sampleMbps < (ppBwLowMbps_ * 0.5);
+    if (before == 0u) {
+        if (cliff || ppBwEwmaMbps_ < ppBwLowMbps_) {
+            after = 1u;
+            ppUpSwitchStreak_ = 0u;
+        }
+    } else if (ppBwEwmaMbps_ > ppBwHighMbps_ && sampleMbps > ppBwHighMbps_) {
+        // Climbing back to F32 needs the EWMA *and* the current sample above
+        // the high watermark, for two samples running. Requiring the sample too
+        // is what stops a stale EWMA (still high from a fast prefix) from
+        // flipping the format back while the link is actually slow.
+        ppUpSwitchStreak_ += 1u;
+        if (ppUpSwitchStreak_ >= 2u) {
+            after = 0u;
+            ppUpSwitchStreak_ = 0u;
+        }
+    } else {
+        ppUpSwitchStreak_ = 0u;
+    }
+
+    if (after != before) {
+        if (after == 1u) ppDynamicDownSwitches_ += 1u;
+        else ppDynamicUpSwitches_ += 1u;
+        std::printf("[pp-dynamic] pos=%u switch=%s->%s bw_mbps=%.1f ewma_mbps=%.1f rtt_us=%.0f\n",
+            (unsigned)position,
+            before == (NnUint)NN_PP_WIRE_F32 ? "F32" : "Q80",
+            after == (NnUint)NN_PP_WIRE_F32 ? "F32" : "Q80",
+            sampleMbps,
+            ppBwEwmaMbps_,
+            rttUs);
+        std::fflush(stdout);
+    }
+    ppSendWireMode_ = after;
+    return after;
+}
+
+void NnNetwork::notePpRecvWireKind(NnUint wireKind) {
+    lastRecvPpWireMode_ = wireKind;
+    if (!ppDynamicEnabled_) return;
+    if (wireKind == 0u) ppDynamicF32Recvs_ += 1u;
+    else ppDynamicQ80Recvs_ += 1u;
+}
+
+void NnNetwork::printPpDynamicSummary(const char *role, NnUint nodeIndex) const {
+    if (!ppDynamicEnabled_) return;
+    std::printf("[pp-dynamic-summary] role=%s node=%u bw_low_mbps=%.1f bw_high_mbps=%.1f "
+                "ewma_mbps=%.1f last_sample_mbps=%.1f rtt_us=%.0f samples=%u "
+                "f32_sends=%u q80_sends=%u f32_recvs=%u q80_recvs=%u "
+                "down_switches=%u up_switches=%u f32_wire_bytes=%llu q80_wire_bytes=%llu wire_mode=%s "
+                "send_calls=%llu recv_calls=%llu\n",
+        role == nullptr ? "unknown" : role,
+        (unsigned)nodeIndex,
+        ppBwLowMbps_,
+        ppBwHighMbps_,
+        ppBwEwmaMbps_,
+        ppLastSampleMbps_,
+        ppLastRttUs_,
+        (unsigned)ppDynamicSamples_,
+        (unsigned)ppDynamicF32Sends_,
+        (unsigned)ppDynamicQ80Sends_,
+        (unsigned)ppDynamicF32Recvs_,
+        (unsigned)ppDynamicQ80Recvs_,
+        (unsigned)ppDynamicDownSwitches_,
+        (unsigned)ppDynamicUpSwitches_,
+        ppDynamicF32WireBytes_,
+        ppDynamicQ80WireBytes_,
+        ppSendWireMode_ == (NnUint)NN_PP_WIRE_F32 ? "F32" : "Q80",
+        (unsigned long long)ppSendCalls_.load(std::memory_order_relaxed),
+        (unsigned long long)ppRecvCalls_.load(std::memory_order_relaxed));
+    std::fflush(stdout);
 }
 
 bool NnNetwork::takePpDeliveryNeedNote(NnUint position, NnUint deadNode) {
@@ -3324,7 +3792,130 @@ static void sendPpToNext(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer,
     // Keep the exact bytes the next hop received. A NEED answer replays them to
     // the stage after a dead peer, so the layer output is not recomputed here.
     network->saveLastPpActivation(buffer, nBytes);
-    network->sendToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex, buffer, nBytes);
+    // Same paced writer the dynamic path uses, so a static f32 / q80 handoff is
+    // throttled by EDGEVISOR_PP_SIM_LINK_SCHEDULE exactly like a dynamic one.
+    // With no schedule set this is the plain sendToNode() it always was.
+    network->sendPpStaticToNode(plan->stages[nextStageIndex].rootNodeIndex, myNodeIndex,
+                                buffer, nBytes, network->getCurrentPosition());
+    // Wire accounting: one call per token per boundary hop. Two relaxed atomic
+    // adds after the write, so the decode path is unchanged in any measurable way.
+    network->notePpSendWire(nBytes);
+}
+
+// Frames `wireKind`'s payload with the 8-byte dynamic header, writes header +
+// payload as one packet (so failover replay of the saved bytes is exact), and
+// folds the measured transfer into the controller. Returns the wire kind that
+// will be used for the next token.
+NnUint NnNetwork::sendPpDynamicToNode(NnUint targetNodeIndex, NnUint myNodeIndex, NnUint position,
+                                      NnByte *f32Ptr, NnSize f32Bytes,
+                                      NnByte *q80Ptr, NnSize q80Bytes) {
+    if (!ppDynamicEnabled_) return 0u;
+    if (!ppDynamicPipesReady() && !resolvePpDynamicBuffers(&f32Ptr, &f32Bytes, &q80Ptr, &q80Bytes)) {
+        throw std::runtime_error("dynamic PP send: payload pipes are not resolved");
+    }
+    if (f32Ptr == nullptr || q80Ptr == nullptr || f32Bytes == 0u || q80Bytes == 0u) {
+        if (!resolvePpDynamicBuffers(&f32Ptr, &f32Bytes, &q80Ptr, &q80Bytes)) {
+            throw std::runtime_error("dynamic PP send: payload pipes are not resolved");
+        }
+    }
+
+    const NnUint wireKind = ppSendWireMode_ == (NnUint)NN_PP_WIRE_F32
+        ? (NnUint)NN_PP_WIRE_F32 : (NnUint)NN_PP_WIRE_Q80;
+    const bool isF32Wire = wireKind == (NnUint)NN_PP_WIRE_F32;
+    const NnByte *payload = isF32Wire ? (const NnByte *)f32Ptr : (const NnByte *)q80Ptr;
+    const NnSize payloadBytes = isF32Wire ? f32Bytes : q80Bytes;
+
+    NnPpDynamicHeader header{};
+    header.magic = NN_PP_DYNAMIC_MAGIC;
+    header.wireKind = wireKind;
+
+    // One framed packet: header first, payload immediately after, so the bytes
+    // saved for failover replay are exactly the bytes the peer reads.
+    std::vector<NnByte> packet((size_t)sizeof(header) + (size_t)payloadBytes);
+    std::memcpy(packet.data(), &header, sizeof(header));
+    if (payloadBytes > 0u) std::memcpy(packet.data() + sizeof(header), payload, (size_t)payloadBytes);
+    const NnSize packetBytes = (NnSize)packet.size();
+
+    const int socketIndex = getSocketIndexForNode(targetNodeIndex, myNodeIndex);
+    if (socketIndex < 0 && targetNodeIndex != myNodeIndex) {
+        throw NnPeerOfflineException(targetNodeIndex, "dynamic PP send: socket offline");
+    }
+
+    const auto startTime = std::chrono::steady_clock::now();
+    // The rate the simulated link paced this write at, 0 when no schedule is
+    // set. Used as the bandwidth sample in place of the wall clock: the pacing
+    // is what models the link, and re-measuring it on a loopback test host only
+    // adds scheduler noise (a 3 KB packet at 5 Gbps is far below the sleep
+    // granularity). The trace still prints both numbers.
+    if (!ppSimLinkConfigLoaded_) initPpSimLinkConfig();
+    const double simMbpsApplied = ppSimLinkConfigured_
+        ? ppSimLinkRateFor(ppSimLinkPos_, ppSimLinkMbps_, position) : 0.0;
+    writePacedToNode(targetNodeIndex, myNodeIndex, packet.data(), packetBytes, position);
+    const double elapsedUs = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - startTime).count();
+    (void)socketIndex;
+
+    // The saved copy is the framed packet, so ppResolveDeadNextHop replays the
+    // header with the payload it describes.
+    saveLastPpActivation(packet.data(), packetBytes);
+    notePpSendWire(packetBytes);
+
+    double deliveryRateBps = 0.0;
+    double rttUs = 0.0;
+#ifndef _WIN32
+    if (socketIndex >= 0) ppReadTcpInfo(sockets[(NnUint)socketIndex], &deliveryRateBps, &rttUs);
+#endif
+    const NnUint nextMode = notePpSendSample(position, wireKind, packetBytes, elapsedUs, deliveryRateBps, rttUs,
+                                            simMbpsApplied);
+    ppSendWireMode_ = nextMode;
+    if (ppDynamicState_ != nullptr) {
+        ppDynamicState_->sendMode.store(nextMode, std::memory_order_relaxed);
+    }
+#ifndef _WIN32
+    if (socketIndex >= 0 && peerLooksOffline(targetNodeIndex)) {
+        deactivateNode(targetNodeIndex, 0u);
+        if (ppResolveDeadNextHop(ppPlan_, myNodeIndex, targetNodeIndex)) return nextMode;
+        throw NnPeerOfflineException(targetNodeIndex,
+            "PP delivery is ambiguous after a buffered dynamic send; restart required");
+    }
+#endif
+    return nextMode;
+}
+
+NnUint NnNetwork::recvPpDynamicFromNode(NnUint sourceNodeIndex, NnUint myNodeIndex,
+                                        NnByte *f32Ptr, NnSize f32Bytes,
+                                        NnByte *q80Ptr, NnSize q80Bytes) {
+    if (!ppDynamicEnabled_) return 0u;
+    if (f32Ptr == nullptr || q80Ptr == nullptr || f32Bytes == 0u || q80Bytes == 0u) {
+        if (!resolvePpDynamicBuffers(&f32Ptr, &f32Bytes, &q80Ptr, &q80Bytes)) {
+            throw std::runtime_error("dynamic PP receive: payload pipes are not resolved");
+        }
+    }
+    const int socketIndex = getSocketIndexForNode(sourceNodeIndex, myNodeIndex);
+    if (socketIndex < 0 && sourceNodeIndex != myNodeIndex) {
+        throw NnPeerOfflineException(sourceNodeIndex, "dynamic PP receive: socket offline");
+    }
+
+    NnPpDynamicHeader header{};
+    if (socketIndex >= 0) read((NnUint)socketIndex, &header, sizeof(header));
+    if (header.magic != NN_PP_DYNAMIC_MAGIC) {
+        throw std::runtime_error("dynamic PP receive: bad framing magic (root/worker binary mismatch)");
+    }
+    if (header.wireKind != (NnUint)NN_PP_WIRE_F32 && header.wireKind != (NnUint)NN_PP_WIRE_Q80) {
+        throw std::runtime_error("dynamic PP receive: unsupported wire kind " + std::to_string((unsigned)header.wireKind));
+    }
+    const bool isF32Wire = header.wireKind == (NnUint)NN_PP_WIRE_F32;
+    const NnSize payloadBytes = isF32Wire ? f32Bytes : q80Bytes;
+    NnByte *payload = isF32Wire ? f32Ptr : q80Ptr;
+    if (socketIndex >= 0 && payloadBytes > 0u) read((NnUint)socketIndex, payload, payloadBytes);
+
+    lastRecvPpWireMode_ = header.wireKind;
+    if (ppDynamicState_ != nullptr) {
+        ppDynamicState_->lastRecvMode.store(header.wireKind, std::memory_order_relaxed);
+    }
+    notePpRecvWireKind(header.wireKind);
+    notePpRecvWire((NnSize)sizeof(header) + payloadBytes);
+    return header.wireKind;
 }
 
 // The previous stage is whoever must replay. It is listening on its socket to
@@ -3357,6 +3948,9 @@ static void recvPpFromPrev(NnNetwork *network, NnUint myNodeIndex, NnByte *buffe
     const NnUint prevStageIndex = getPpPrevStageIndex(plan, slot);
     if (prevStageIndex == (NnUint)-1 || prevStageIndex >= plan->nStages) return;
     network->recvFromNode(plan->stages[prevStageIndex].rootNodeIndex, myNodeIndex, buffer, nBytes);
+    // Symmetric to the send side: the received byte count is the wire format
+    // the sender chose, which is how a stage verifies it got Q80 and not FP32.
+    network->notePpRecvWire(nBytes);
 }
 
 static void syncPpSend(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, NnSize nBytes, 
@@ -3377,6 +3971,13 @@ static void syncPpSend(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, N
             }
         }
     }
+    // --pp-float-type dynamic builds its own framing and picks the payload from
+    // the controller. A static f32/q80 run keeps the byte-for-byte path below,
+    // including the sync's own buffer.
+    if (network->ppDynamicMode()) {
+        sendPpDynamic(network, myNodeIndex, plan);
+        return;
+    }
     // Once write starts, an error or post-write EOF is ambiguous. Let the
     // caller restart instead of retrying an activation that may be delivered.
     sendPpToNext(network, myNodeIndex, buffer, nBytes, plan);
@@ -3384,6 +3985,26 @@ static void syncPpSend(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, N
 
 static void syncPpRecv(NnNetwork *network, NnUint myNodeIndex, NnByte *buffer, NnSize nBytes, 
                        const NnUnevenPartitionPlan *plan) {
+    if (network->ppDynamicMode()) {
+        try {
+            recvPpDynamic(network, myNodeIndex, plan);
+            return;
+        } catch (const NnPeerOfflineException &offline) {
+            NnUnevenPartitionPlan *mutablePlan = const_cast<NnUnevenPartitionPlan *>(plan);
+            if (g_ppFailover == nullptr || !g_ppFailover(mutablePlan, myNodeIndex, offline.peerNodeIndex, false)) throw;
+            NnUint destNode = 0u;
+            NnUint slot = 0u;
+            const NnStageConfig *mine = ppStageForNode(plan, myNodeIndex, &slot);
+            if (mine != nullptr) {
+                const NnUint prevStage = getPpPrevStageIndex(plan, slot);
+                if (prevStage != (NnUint)-1 && prevStage < plan->nStages)
+                    destNode = plan->stages[prevStage].rootNodeIndex;
+            }
+            writePpDeliveryNeedFrame(network, destNode, network->getCurrentPosition(), offline.peerNodeIndex);
+            recvPpDynamic(network, myNodeIndex, plan);
+            return;
+        }
+    }
     try {
         recvPpFromPrev(network, myNodeIndex, buffer, nBytes, plan);
     } catch (const NnPeerOfflineException &offline) {
@@ -3620,6 +4241,13 @@ void NnNetworkNodeSynchronizer::onSyncStepComplete(NnUint segmentIndex) {
 
 void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
+
+    // --pp-float-type dynamic needs both payload pipes on the transport, and the
+    // app can only turn dynamic mode on after this object and the executor both
+    // exist. Resolve them on the first PP sync instead of in the constructor.
+    if (network != nullptr && network->ppDynamicMode() && !network->ppDynamicPipesReady()) {
+        network->setPpDynamicPipesFromGraph(netConfig, execution);
+    }
 
     static const bool kvAggProof = envFlagEnabled("EDGEVISOR_KV_AGGREGATE_PROOF");
     static const bool kvAggProofAllBatches = envFlagEnabled("EDGEVISOR_KV_AGGREGATE_PROOF_ALL_BATCHES");

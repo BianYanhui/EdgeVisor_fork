@@ -7,6 +7,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "nn/nn-quants.hpp"
 
 // One hardware sample. Negative fields are unknown. The caller sets timestampMs.
 struct HardwareTick {
@@ -39,6 +40,10 @@ struct ModelShape {
     unsigned maxSeqLen;
     unsigned nLayers;
     int weightType;
+    // Mixed-precision KV. 0 is F_32 so an aggregate that never sets these
+    // (every existing caller) keeps pricing KV at full precision.
+    unsigned kvFloatType = 0u;
+    unsigned shadowKvType = 0u;
 };
 
 // Repeats one representative layer without reallocating, so a short run times
@@ -164,14 +169,79 @@ inline unsigned estimateLayerCap(unsigned long long freeBytes, const ModelShape 
     return capFromLayerBytes(freeBytes, perLayer, shape.nLayers);
 }
 
+// Exact KV-cache bytes one layer of `kvFloatType` occupies, plus the
+// conversion scratch the mixed-precision paths need.
+//
+// The quantized numbers are the same formulas nn-core uses to size the real
+// buffers, so a budget built on this agrees with what the allocator asks for:
+//   K: per slot [meta 64B][32-token SoA groups with fp16 d/m][32-token FP32
+//      residual], where one group is kvWidth channels.
+//   V: plain 32-channel blocked quantization of the seqLen x kvWidth rows.
+// kvFloatType is the NnFloatType value: 4 is F_Q4_KV, 5 is F_Q2_KV, anything
+// else (0 = F_32) is two full-precision caches. The trailing
+// KV_QUANT_GROUP_SIZE * kvDim * 4 is the scratch a Q2 -> Q4 or quant -> F32
+// promotion materializes while a layer switches roles.
+inline double estimateKvCacheBytesPerLayer(
+    unsigned kvFloatType,
+    unsigned seqLen,
+    unsigned kvDim,
+    unsigned kvSlotCount = 1u) {
+    static_assert(sizeof(NnBlockQ4Kv) == 20u, "KIVI Q4 block is 20 bytes");
+    static_assert(sizeof(NnBlockQ2Kv) == 12u, "KIVI Q2 block is 12 bytes");
+    if (seqLen == 0u || kvDim == 0u) return 0.0;
+    const unsigned slots = kvSlotCount == 0u ? 1u : kvSlotCount;
+    const double width = (double)kvDim;
+    if (kvFloatType != 4u && kvFloatType != 5u)
+        return 2.0 * (double)seqLen * (double)slots * width * 4.0;
+    const unsigned group = KV_QUANT_GROUP_SIZE;
+    const unsigned groups = (seqLen + group - 1u) / group;
+    const double blockBytes = (double)(kvFloatType == 4u ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv));
+    const double kPerSlot = (double)kvCacheKMetaBytes()
+        + (double)groups * width * blockBytes
+        + (double)group * width * 4.0;
+    const double vTotal = (double)seqLen * (double)slots * width * blockBytes / (double)group;
+    return kPerSlot * (double)slots + vTotal + (double)group * width * 4.0;
+}
+
 // --auto keeps a full F32 K and V for every resident layer. The speed-pack cap
 // prices that KV at the sync width, so it admits copies that do not fit.
+// shape.kvFloatType lets a Q4/Q2 primary cache admit more layers.
 inline unsigned estimateResidentLayerCap(unsigned long long freeBytes, const ModelShape &shape) {
     if (shape.dim == 0u || shape.hiddenDim == 0u) return 8u;
     const unsigned seq = shape.maxSeqLen == 0u ? 2048u : shape.maxSeqLen;
     const double perLayer = estimateLayerWeightBytes(shape)
-        + (2.0 * (double)seq * (double)kvDimOf(shape) * 4.0);
+        + estimateKvCacheBytesPerLayer(shape.kvFloatType, seq, kvDimOf(shape));
     return capFromLayerBytes(freeBytes, perLayer, shape.nLayers);
+}
+
+// How many extra (shadow) layers this device can hold once its primary layers
+// are resident. Each shadow layer costs its weights plus a KV cache at
+// shape.shadowKvType, which is the whole point of a Q2 shadow: the same spare
+// memory buys strictly more redundant boundary layers than an F32 copy.
+// primaryLayers is what the stage really keeps, so a stage that gave layers
+// away to a migration is charged only for what it still holds.
+inline unsigned estimateShadowCapWithPrecision(
+    unsigned long long freeBytes,
+    unsigned primaryLayers,
+    const ModelShape &shape) {
+    if (shape.dim == 0u || shape.hiddenDim == 0u) return 0u;
+    const unsigned seq = shape.maxSeqLen == 0u ? 2048u : shape.maxSeqLen;
+    const double weightBytes = estimateLayerWeightBytes(shape);
+    const double primaryPerLayer = weightBytes
+        + estimateKvCacheBytesPerLayer(shape.kvFloatType, seq, kvDimOf(shape));
+    const double shadowPerLayer = weightBytes
+        + estimateKvCacheBytesPerLayer(shape.shadowKvType, seq, kvDimOf(shape));
+    if (!(shadowPerLayer > 0.0)) return 0u;
+    const double budget = (double)effectiveFreeBytes(freeBytes) * memoryBudgetFraction();
+    const double spare = budget - (double)primaryLayers * primaryPerLayer;
+    // Keep the same one-layer headroom capFromLayerBytes leaves everywhere else.
+    if (!(spare > shadowPerLayer)) return 0u;
+    const double layers = (spare - shadowPerLayer) / shadowPerLayer;
+    if (layers <= 0.0) return 0u;
+    if (layers >= (double)0xffffffffu) return 0xffffffffu;
+    unsigned cap = (unsigned)layers;
+    if (shape.nLayers > 0u && cap > shape.nLayers) cap = shape.nLayers;
+    return cap;
 }
 
 // Distribute layers so the pipeline is balanced, not so the fastest device

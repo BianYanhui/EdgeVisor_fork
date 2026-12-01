@@ -27,6 +27,14 @@ NnSize getBytes(NnFloatType floatType, NnSize n) {
         assert(n % Q80_BLOCK_SIZE == 0);
         return (n / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
     }
+    if (floatType == F_Q4_KV) {
+        assert(n % KV_QUANT_GROUP_SIZE == 0);
+        return (n / KV_QUANT_GROUP_SIZE) * sizeof(NnBlockQ4Kv);
+    }
+    if (floatType == F_Q2_KV) {
+        assert(n % KV_QUANT_GROUP_SIZE == 0);
+        return (n / KV_QUANT_GROUP_SIZE) * sizeof(NnBlockQ2Kv);
+    }
     throw std::invalid_argument("Unsupported float type: " + std::to_string(floatType));
 }
 
@@ -39,6 +47,10 @@ NnSize getBlockSize(NnFloatType floatType) {
         return Q40_BLOCK_SIZE;
     if (floatType == F_Q80)
         return Q80_BLOCK_SIZE;
+    if (floatType == F_Q4_KV)
+        return KV_QUANT_GROUP_SIZE;
+    if (floatType == F_Q2_KV)
+        return KV_QUANT_GROUP_SIZE;
     throw std::invalid_argument("Unsupported float type");
 }
 
@@ -52,6 +64,11 @@ NnOpQuantType getOpQuantType(NnFloatType input, NnFloatType weight, NnFloatType 
             return F32_Q80_F32;
         if (weight == F_Q40)
             return F32_Q40_F32;
+        // KIVI-style KV cache reads: the middle slot names the quantized KV type.
+        if (weight == F_Q4_KV)
+            return F32_Q4KV_F32;
+        if (weight == F_Q2_KV)
+            return F32_Q2KV_F32;
     }
     if (input == F_32 && output == F_Q80) {
         if (weight == F_UNK || weight == F_32)
@@ -70,6 +87,23 @@ NnOpQuantType getOpQuantType(NnFloatType input, NnFloatType weight, NnFloatType 
     if (input == F_Q80 && output == F_Q80) {
         if (weight == F_UNK || weight == F_Q80)
             return Q80_Q80_Q80;
+    }
+    // KIVI-style KV cache moves: the middle slot names the quantized KV type.
+    if (input == F_32 && output == F_Q4_KV) {
+        if (weight == F_UNK || weight == F_32 || weight == F_Q4_KV)
+            return F32_F32_Q4KV;
+    }
+    if (input == F_32 && output == F_Q2_KV) {
+        if (weight == F_UNK || weight == F_32 || weight == F_Q2_KV)
+            return F32_F32_Q2KV;
+    }
+    if (input == F_Q4_KV && output == F_32) {
+        if (weight == F_UNK || weight == F_32 || weight == F_Q4_KV)
+            return F32_Q4KV_F32;
+    }
+    if (input == F_Q2_KV && output == F_32) {
+        if (weight == F_UNK || weight == F_32 || weight == F_Q2_KV)
+            return F32_Q2KV_F32;
     }
     throw std::invalid_argument("Unsupported op quant: " + 
         std::string(floatTypeToString(input)) + "/" +
@@ -113,6 +147,10 @@ const char *opQuantTypeToString(NnOpQuantType type) {
     if (type == Q80_Q80_F32) return "Q80_Q80_F32";
     if (type == Q80_Q40_F32) return "Q80_Q40_F32";
     if (type == Q80_F32_F32) return "Q80_F32_F32";
+    if (type == F32_F32_Q4KV) return "F32_F32_Q4KV";
+    if (type == F32_F32_Q2KV) return "F32_F32_Q2KV";
+    if (type == F32_Q4KV_F32) return "F32_Q4KV_F32";
+    if (type == F32_Q2KV_F32) return "F32_Q2KV_F32";
     throw std::invalid_argument("Unknown op quant type");
 }
 
@@ -145,6 +183,34 @@ NnSize3D size3D(NnFloatType floatType, NnUint z, NnUint y, NnUint x) {
     NnSize len = z * y * x;
     NnSize lenXY = y * x;
     return { floatType, z, y, x, len, getBytes(floatType, len), getBytes(floatType, lenXY) };
+}
+
+bool isKvQuantFloatType(NnFloatType floatType) {
+    return floatType == F_Q4_KV || floatType == F_Q2_KV;
+}
+
+NnSize3D sizeKvCacheK(NnFloatType kvType, NnUint kvSlotCount, NnUint seqLen, NnUint kvWidth) {
+    if (!isKvQuantFloatType(kvType))
+        return size2D(kvType, seqLen * kvSlotCount, kvWidth);
+
+    // Per-slot K layout: [meta 64B][quantized 32-token groups][32-token FP32 residual].
+    const NnSize perSlotBytes = kvCacheKMetaBytes() +
+        kvCacheKSlotBytes(kvType, seqLen, kvWidth) +
+        kvCacheKResidualBytes(kvWidth);
+
+    NnSize3D size;
+    size.floatType = kvType;
+    size.z = 1u;
+    size.y = kvSlotCount;
+    size.x = (NnUint)perSlotBytes; // per-slot extent in bytes
+    size.length = perSlotBytes * (NnSize)kvSlotCount;
+    size.nBytes = perSlotBytes * (NnSize)kvSlotCount;
+    size.nBytesXY = perSlotBytes;
+    return size;
+}
+
+NnSize3D sizeKvCacheV(NnFloatType kvType, NnUint kvSlotCount, NnUint seqLen, NnUint kvWidth) {
+    return size2D(kvType, seqLen * kvSlotCount, kvWidth);
 }
 
 NnPointerConfig pointerBatchConfig(NnPointerSource source, NnUint index) {

@@ -1,0 +1,330 @@
+{
+  "captured_at": "2026-11-26T01:19:33",
+  "kill_pos": 40,
+  "model": "llama3.2-3b",
+  "note": "G0 is the no-migration reference: F32/F32 needs no conversion, its takeover succeeds and worker 1 rejoins. G1/G2/G3 lose worker 1 at the same position and the two neighbours take over half of the dead stage each, promoting the redundant copy to the primary precision before the gate opens on it (G1 Q2->F32, G2 F32->Q4, G3 Q2->Q4). The conversion refreshes only the segments that own the converted buffers, so it runs inside the live takeover instead of aborting in NnExecutor::refreshPointers. The killed worker is restarted mid-decode and rejoins its stage, and its layers are demoted back to the shadow precision on the neighbours. A Q2 or Q4 -> F32/Q4 promotion is a lossy approximation by construction, so the generated text is compared against G0 rather than claimed to match: text_exact_match_vs_g0 / text_lcp_chars_vs_g0 / text_char_agreement_vs_g0 quantify what the precision change cost, not whether the takeover worked.",
+  "ratios": "1@8*1@4*1@8*1@8",
+  "redundant_boundary_depths": "2,2;2,2;2,2",
+  "rejoin_pos": 60,
+  "runs": {
+    "G0": {
+      "aborted_reason": "",
+      "catchup_last_kv_end": 134,
+      "catchup_sealed": 1,
+      "catchup_steps": 9,
+      "completed": true,
+      "convert_by_kind": {},
+      "convert_count": 0,
+      "convert_kinds": [],
+      "convert_us_total": 0,
+      "critical_error": [],
+      "generated_text": "A pipeline parallel inference engine is a type of neural network architecture that processes input data in a pipeline fashion, where each device (or layer) processes a portion of the input data in parallel. When one device disappears, the engine must continue to serve tokens (or predictions) to the downstream devices. Here's how it works**Pre-requisites:1. **Device redundancy**: The surviving devices must already hold a certain amount of \"buffered\" or \"cached\" tokens from previous computations. This allows the engine to continue serving tokens to the downstream devices even if one device disappears2. **Token caching**: The surviving devices must already hold a certain amount of \"cached\" tokens from previous computations. This allows the engine to continue serving tokens to the downstream devices even if one device disappears**How it works:1. **Device disappearance**: When a device disappears, the engine must continue serving tokens to the downstream devices2. **Token caching**: The surviving devices must already hold a certain amount of \"cached\" tokens from previous computations3. **Token serving**: The engine serves tokens",
+      "kill_pos": 41,
+      "preabort_convert_count": 0,
+      "preabort_convert_kinds": [],
+      "preabort_convert_us": [],
+      "preabort_convert_us_total": 0,
+      "primary_kv_type": "f32",
+      "rc": 0,
+      "rejoin": {
+        "end": "12",
+        "kv": "134",
+        "node": "1",
+        "stage": "1",
+        "start": "8"
+      },
+      "rejoin_latency_ms": 2407.576322555542,
+      "rejoin_pos": 62,
+      "rejoin_request": {
+        "addr": "127.0.0.1:37401",
+        "end": "12",
+        "pos": "80",
+        "start": "8"
+      },
+      "rejoin_requested": true,
+      "rejoin_seen": true,
+      "rollback_by_kind": {},
+      "rollback_count": 0,
+      "rollback_kinds": [],
+      "shadow_kv_type": "f32",
+      "shadow_ready_rate": 1.0,
+      "split": {
+        "dead": "1",
+        "end": "12",
+        "prefix": "2",
+        "start": "8",
+        "suffix": "2"
+      },
+      "switch_gap_ms": 552.2644519805908,
+      "tail_tokens_per_s": 33.85,
+      "takeover_latency_ms": 150.56371688842773,
+      "takeover_overhead_ms": 59.11999999999999,
+      "takeover_rejects": [],
+      "takeover_seen": true,
+      "takeover_token_ms": 84.1,
+      "text_char_agreement_vs_g0": null,
+      "text_exact_match_vs_g0": null,
+      "text_lcp_chars_vs_g0": null,
+      "text_len": 1141,
+      "tokens_emitted": 222,
+      "tpot_after_median_ms": 26.83,
+      "tpot_before_median_ms": 24.98
+    },
+    "G1": {
+      "aborted_reason": "",
+      "catchup_last_kv_end": 131,
+      "catchup_sealed": 1,
+      "catchup_steps": 9,
+      "completed": true,
+      "convert_by_kind": {
+        "Q2->F32": {
+          "count": 4,
+          "nodes": [
+            0,
+            2
+          ],
+          "us_max": 10731,
+          "us_min": 725,
+          "us_total": 24286
+        }
+      },
+      "convert_count": 4,
+      "convert_kinds": [
+        "Q2->F32"
+      ],
+      "convert_us_total": 24286,
+      "critical_error": [],
+      "generated_text": "A pipeline parallel inference engine is a type of neural network architecture that can handle missing or disappearing devices (also known as \"missing data\" or \"device failures\") in a distributed inference setting. Here's how it works**Background**: In a distributed inference setting, devices (e.g., GPUs, TPUs, or FPGAs) are used to process and compute the output of a neural network. Each device receives a portion of the input data and computes a portion of the output. The devices are connected in a pipeline fashion, with each device processing a portion of the input data and passing the result to the next device in the pipeline**Key Components**1.  **Device Failure**: If a device fails, the pipeline is broken, and the entire pipeline is lost2.  **Device Replacement**: The surviving devices must already hold the data for the device that failed3.  **Device Recovery**: The surviving devices can recover the data for the failed device by re-computing the output**Surviving Devices**: The surviving devices must already hold the data for the failed device",
+      "kill_pos": 42,
+      "preabort_convert_count": 0,
+      "preabort_convert_kinds": [],
+      "preabort_convert_us": [],
+      "preabort_convert_us_total": 0,
+      "primary_kv_type": "f32",
+      "rc": 0,
+      "rejoin": {
+        "end": "12",
+        "kv": "131",
+        "node": "1",
+        "stage": "1",
+        "start": "8"
+      },
+      "rejoin_latency_ms": 2255.990982055664,
+      "rejoin_pos": 64,
+      "rejoin_request": {
+        "addr": "127.0.0.1:37404",
+        "end": "12",
+        "pos": "80",
+        "start": "8"
+      },
+      "rejoin_requested": true,
+      "rejoin_seen": true,
+      "rollback_by_kind": {
+        "F32->Q2": {
+          "count": 4,
+          "nodes": [
+            0,
+            2
+          ],
+          "us_max": 0,
+          "us_min": null,
+          "us_total": 0
+        }
+      },
+      "rollback_count": 4,
+      "rollback_kinds": [
+        "F32->Q2"
+      ],
+      "shadow_kv_type": "q2",
+      "shadow_ready_rate": 1.0,
+      "split": {
+        "dead": "1",
+        "end": "12",
+        "prefix": "2",
+        "start": "8",
+        "suffix": "2"
+      },
+      "switch_gap_ms": 458.24432373046875,
+      "tail_tokens_per_s": 35.39,
+      "takeover_latency_ms": 157.16981887817383,
+      "takeover_overhead_ms": 13.575000000000003,
+      "takeover_rejects": [],
+      "takeover_seen": true,
+      "takeover_token_ms": 36.03,
+      "text_char_agreement_vs_g0": 0.17090271691498685,
+      "text_exact_match_vs_g0": 0,
+      "text_lcp_chars_vs_g0": 83,
+      "text_len": 1063,
+      "tokens_emitted": 222,
+      "tpot_after_median_ms": 25.54,
+      "tpot_before_median_ms": 22.455
+    },
+    "G2": {
+      "aborted_reason": "",
+      "catchup_last_kv_end": 126,
+      "catchup_sealed": 1,
+      "catchup_steps": 9,
+      "completed": true,
+      "convert_by_kind": {
+        "F32->Q4": {
+          "count": 4,
+          "nodes": [
+            0,
+            2
+          ],
+          "us_max": 9567,
+          "us_min": 468,
+          "us_total": 11683
+        }
+      },
+      "convert_count": 4,
+      "convert_kinds": [
+        "F32->Q4"
+      ],
+      "convert_us_total": 11683,
+      "critical_error": [],
+      "generated_text": "A pipeline parallel inference engine is a type of neural network architecture that processes inputs in a pipeline fashion, where each device (or layer) processes a portion of the input before passing it to the next device. This architecture is particularly well-suited for handling missing or corrupted data, as it allows the engine to continue processing the input even if one or more devices failHere's how a pipeline parallel inference engine keeps serving tokens after one of its devices disappears1.  **Device failure**: When a device fails, the engine must continue processing the input. This can be achieved by having the surviving devices take over the failed device's responsibilities2.  **Device redundancy**: The engine has redundant devices that can take over the failed device's responsibilities. This allows the engine to continue processing the input even if one device fails3.  **Device failure detection**: The engine has mechanisms in place to detect device failures. This allows the engine to take corrective action and continue processing the input4.  **Device recovery**: The engine has mechanisms in place to recover from device failures. This allows the engine to",
+      "kill_pos": 42,
+      "preabort_convert_count": 0,
+      "preabort_convert_kinds": [],
+      "preabort_convert_us": [],
+      "preabort_convert_us_total": 0,
+      "primary_kv_type": "q4",
+      "rc": 0,
+      "rejoin": {
+        "end": "12",
+        "kv": "126",
+        "node": "1",
+        "stage": "1",
+        "start": "8"
+      },
+      "rejoin_latency_ms": 2563.8744831085205,
+      "rejoin_pos": 61,
+      "rejoin_request": {
+        "addr": "127.0.0.1:37407",
+        "end": "12",
+        "pos": "80",
+        "start": "8"
+      },
+      "rejoin_requested": true,
+      "rejoin_seen": true,
+      "rollback_by_kind": {
+        "Q4->F32": {
+          "count": 4,
+          "nodes": [
+            0,
+            2
+          ],
+          "us_max": 0,
+          "us_min": null,
+          "us_total": 0
+        }
+      },
+      "rollback_count": 4,
+      "rollback_kinds": [
+        "Q4->F32"
+      ],
+      "shadow_kv_type": "f32",
+      "shadow_ready_rate": 1.0,
+      "split": {
+        "dead": "1",
+        "end": "12",
+        "prefix": "2",
+        "start": "8",
+        "suffix": "2"
+      },
+      "switch_gap_ms": 552.1340370178223,
+      "tail_tokens_per_s": 28.79,
+      "takeover_latency_ms": 150.4988670349121,
+      "takeover_overhead_ms": 60.285000000000004,
+      "takeover_rejects": [],
+      "takeover_seen": true,
+      "takeover_token_ms": 88.03,
+      "text_char_agreement_vs_g0": 0.13743676222596965,
+      "text_exact_match_vs_g0": 0,
+      "text_lcp_chars_vs_g0": 98,
+      "text_len": 1186,
+      "tokens_emitted": 222,
+      "tpot_after_median_ms": 32.65,
+      "tpot_before_median_ms": 27.744999999999997
+    },
+    "G3": {
+      "aborted_reason": "",
+      "catchup_last_kv_end": 123,
+      "catchup_sealed": 1,
+      "catchup_steps": 8,
+      "completed": true,
+      "convert_by_kind": {
+        "Q2->Q4": {
+          "count": 4,
+          "nodes": [
+            0,
+            2
+          ],
+          "us_max": 412,
+          "us_min": 99,
+          "us_total": 1001
+        }
+      },
+      "convert_count": 4,
+      "convert_kinds": [
+        "Q2->Q4"
+      ],
+      "convert_us_total": 1001,
+      "critical_error": [],
+      "generated_text": "A pipeline parallel inference engine is a type of neural network architecture that uses multiple parallel paths to process inputs. When one device (or node) in the pipeline disappears, the engine must continue to serve tokens (or outputs) to the downstream devices. Here's how it works**Pre-requisites:1. **Token buffering**: Each device in the pipeline must already have a buffer to store incoming tokens. This buffer is used to store the tokens that are being processed2. **Token passing**: When a device in the pipeline disappears, the tokens that are being processed are passed to the next device in the pipeline**How it works:1. **Token passing**: When a device in the pipeline disappears, the tokens that are being processed are passed to the next device in the pipeline2. **Token buffering**: The next device in the pipeline must already have a buffer to store incoming tokens3. **Token passing**: The tokens that are being processed are passed to the next device in the pipeline**What the surviving devices must already hold:1. **Token passing**: The",
+      "kill_pos": 40,
+      "preabort_convert_count": 0,
+      "preabort_convert_kinds": [],
+      "preabort_convert_us": [],
+      "preabort_convert_us_total": 0,
+      "primary_kv_type": "q4",
+      "rc": 0,
+      "rejoin": {
+        "end": "12",
+        "kv": "123",
+        "node": "1",
+        "stage": "1",
+        "start": "8"
+      },
+      "rejoin_latency_ms": 2410.914421081543,
+      "rejoin_pos": 64,
+      "rejoin_request": {
+        "addr": "127.0.0.1:37410",
+        "end": "12",
+        "pos": "80",
+        "start": "8"
+      },
+      "rejoin_requested": true,
+      "rejoin_seen": true,
+      "rollback_by_kind": {},
+      "rollback_count": 0,
+      "rollback_kinds": [],
+      "shadow_kv_type": "q2",
+      "shadow_ready_rate": 1.0,
+      "split": {
+        "dead": "1",
+        "end": "12",
+        "prefix": "2",
+        "start": "8",
+        "suffix": "2"
+      },
+      "switch_gap_ms": 552.5424480438232,
+      "tail_tokens_per_s": 28.86,
+      "takeover_latency_ms": 150.65598487854004,
+      "takeover_overhead_ms": 6.645,
+      "takeover_rejects": [],
+      "takeover_seen": true,
+      "takeover_token_ms": 30.31,
+      "text_char_agreement_vs_g0": 0.15950920245398773,
+      "text_exact_match_vs_g0": 0,
+      "text_lcp_chars_vs_g0": 83,
+      "text_len": 1058,
+      "tokens_emitted": 222,
+      "tpot_after_median_ms": 33.36,
+      "tpot_before_median_ms": 23.665
+    }
+  },
+  "seq_len": 512,
+  "steps": 260
+}

@@ -113,6 +113,24 @@ public:
     char *ablationLogPath;
     char *experimentId;
     char *ioProfileLogPath;
+    // Mixed-precision KV. The primary K/V caches run at kvFloatType and the
+    // redundant/shadow copies at shadowKvType; both default to F_32.
+    // kvFloatTypeExplicit / shadowKvTypeExplicit record that the run named a
+    // precision, so bootstrap and probe paths do not overwrite it.
+    NnFloatType kvFloatType;
+    NnFloatType shadowKvType;
+    bool kvFloatTypeExplicit;
+    bool shadowKvTypeExplicit;
+    // PP activation precision (--pp-float-type / EDGEVISOR_PP_FLOAT_TYPE).
+    // F_32 keeps the stage handoff at FP32; F_Q80 puts a Q80 activation on the
+    // wire. ppFloatTypeExplicit records that the run named it, so the bootstrap
+    // and the env round-trip do not overwrite the choice.
+    // ppDynamicMode is the "dynamic"/"auto" form: ppFloatType is then F_Q80 (so
+    // X_PP is allocated) and the transport picks F32 or Q80 per token from the
+    // measured link bandwidth.
+    NnFloatType ppFloatType;
+    bool ppFloatTypeExplicit;
+    bool ppDynamicMode;
 
     // worker
     NnUint port;
@@ -559,10 +577,23 @@ typedef struct {
     NnUint joinLayerEnd;
     NnUint joinStageIndex;
     NnUint boundaryDepthsLen; // bytes including '\\0' if present
+    // Mixed-precision KV (NnFloatType as NnUint). The worker must build the
+    // same buffers the root did, or the bootstrapped node config would size
+    // its K/V caches differently from the root's.
+    NnUint kvFloatType;
+    NnUint shadowKvType;
+    // PP activation precision (NnFloatType as NnUint). The worker rebuilds the
+    // same X_PP pipe and pp_cast_out/pp_cast_in segments the root did, so the
+    // bootstrap has to carry the choice with the graph.
+    NnUint ppFloatType;
+    // 0/1, --pp-float-type dynamic: the worker must build the two-cast graph
+    // (pp_cast_out + pp_cast_out_f32) and export
+    // EDGEVISOR_PP_FLOAT_TYPE=dynamic for its own header reloads.
+    NnUint ppDynamicMode;
 } LlmBootstrapPacket;
 
 static constexpr NnUint LLM_BOOTSTRAP_MAGIC = 0x4d424c44u; // 'DLBM' little-endian
-static constexpr NnUint LLM_BOOTSTRAP_VERSION = 15u;
+static constexpr NnUint LLM_BOOTSTRAP_VERSION = 18u;
 
 static constexpr NnUint LLM_SAMPLED_TOKEN_MAGIC = 0x4b545344u; // 'DSTK' little-endian
 static constexpr NnUint LLM_SAMPLED_TOKEN_VERSION = 1u;

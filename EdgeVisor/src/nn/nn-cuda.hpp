@@ -4,6 +4,7 @@
 #include <atomic>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "nn-executor.hpp"
 
@@ -136,6 +137,12 @@ private:
     std::vector<unsigned char> segmentPerfTarget;
     std::vector<NnLayerPerfSegmentBinding> perfBindings;
     bool perfTimingActive;
+    // Host-side mirror of the per-slot quantized-K "sealedThrough" counters.
+    std::unordered_map<unsigned long long, NnUint> kvKSealedThrough;
+    // Exact KV op timing sink (EDGEVISOR_KV_OP_TIMING only). Starts null and
+    // stays null unless the executor enabled timing, which is the only way this
+    // backend ever synchronizes a stream for telemetry.
+    NnKvOpTiming *kvTimingSinkPtr = nullptr;
     void resolveTrailingPipes();
     void releaseSegmentEvents();
 public:
@@ -168,11 +175,45 @@ public:
     NnNodeConfig *getNodeConfig() const { return nodeConfig; }
     NnNetExecution *getNetExecution() const { return netExecution; }
 
+    // Mixed-precision KV cache conversion: reallocates the (K, V) buffer pair
+    // on the GPU and converts the existing contents device-side (Q2 -> Q4
+    // re-packing, quant -> F32 promotion, F32 -> quant demotion) without ever
+    // materializing a full [seqLen, kvDim] FP32 temporary. Returns false when
+    // the requested conversion is not supported.
+    bool convertKvBufferPair(NnUint kBufferIndex, NnUint vBufferIndex, const NnSize3D &newKSize, const NnSize3D &newVSize, NnUint kvWidth, NnUint kvSlotCount, NnUint filledThrough) override;
+
+    // --- Host-side K seal-cursor mirror -----------------------------------
+    // The quantized K cache keeps its "sealedThrough" token count in the first
+    // 4 bytes of every per-slot K image on the device. Reading it back per
+    // forward would cost a D2H transfer, so the host keeps a mirror keyed by
+    // ((bufferIndex << 32) | slotId). The OP_SHIFT K path updates both the
+    // device meta and this mirror deterministically; conversion / row-transfer
+    // paths do the same. A missing entry falls back to a one-off 4-byte read.
+    NnUint getKvKSealedThrough(NnUint bufferIndex, NnUint slotId) const;
+    void setKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint sealedThrough);
+    NnUint readKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint kPerSlotBytes);
+
     void writePipe(NnUint pipeIndex, const NnByte *data, NnSize offset, NnSize nBytes);
     void readPipe(NnUint pipeIndex, NnByte *data, NnSize offset, NnSize nBytes);
     void writeBuffer(NnUint bufferIndex, const NnByte *data, NnSize offset, NnSize nBytes);
     void readBuffer(NnUint bufferIndex, NnByte *data, NnSize offset, NnSize nBytes);
-    void synchronize();
+    void synchronize() override;
+
+    // --- Exact KV op timing (EDGEVISOR_KV_OP_TIMING only) -------------------
+    // A stream synchronize is the only way to bracket a kernel on the host, so
+    // it is confined to this hook and the executor calls it only when the
+    // timing env var is set. Also the place cudaSetDevice() is re-asserted:
+    // the timing bracket may run on the executor's worker thread.
+    void syncForTiming() override;
+    // The segment runs all of its ops inside one forward() call, so the KV op
+    // account has to be taken per op inside executeOp().
+    bool kvOpTimingPerOpInBackend() const override { return kvTimingSinkPtr != nullptr; }
+    // A CUDA segment runs every op inside the op-0 forward() call; the higher
+    // op indexes return immediately. The executor must not skip op 0 when it
+    // gates a dynamic PP cast.
+    bool executesWholeSegmentPerForward() const override { return true; }
+    void setKvOpTimingSink(NnKvOpTiming *sink) override { kvTimingSinkPtr = sink; }
+    NnKvOpTiming *kvOpTimingSink() const override { return kvTimingSinkPtr; }
 
     // --- Single-device pipe residency API ---------------------------------
     void beginForward(NnNetExecution *execution) override;
@@ -266,6 +307,7 @@ private:
 public:
     NnCudaDeviceSegment(NnCudaDevice *device, NnUint segmentIndex, NnSegmentConfig *segmentConfig, NnNetExecution *netExecution);
     ~NnCudaDeviceSegment() override;
+    NnDevice *getDevice() const override { return device; }
     void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) override;
     void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void setPartitionPlan(const NnUnevenPartitionPlan *plan) override;

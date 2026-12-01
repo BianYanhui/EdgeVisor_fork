@@ -1275,6 +1275,18 @@ static bool handleVulkanPlanApply(
     return true;
 }
 
+static constexpr NnSize VULKAN_KV_CONVERT_ZERO_CHUNK = 65536u;
+
+static void writeZeroRangeVulkan(NnVulkanBuffer *buffer, const NnSize offset, const NnSize size) {
+    std::vector<NnByte> zeros((size_t)std::min<NnSize>(size, VULKAN_KV_CONVERT_ZERO_CHUNK), 0);
+    NnSize done = 0u;
+    while (done < size) {
+        const NnSize step = std::min<NnSize>(size - done, (NnSize)zeros.size());
+        buffer->write(zeros.data(), offset + done, step);
+        done += step;
+    }
+}
+
 NnVulkanDeviceData::NnVulkanDeviceData(NnVulkanBufferFactory *bufferFactory, NnNetConfig *netConfig, NnNodeConfig *nodeConfig) :
     netConfig(netConfig),
     nodeConfig(nodeConfig),
@@ -1291,6 +1303,11 @@ NnVulkanDeviceData::NnVulkanDeviceData(NnVulkanBufferFactory *bufferFactory, NnN
         const NnBufferConfig *config = &nodeConfig->buffers[i];
         const bool isSliceable = config->size.z == 1u;
         buffers[i] = bufferFactory->create(config->name, config->size.nBytes, isSliceable, vk::BufferUsageFlagBits::eStorageBuffer, false);
+        // A quantized K cache keeps its seal cursor and its FP32 residual ring in
+        // the buffer itself, and device-local memory arrives undefined. Start it
+        // zeroed so an unsealed slot reads as "no tokens sealed yet".
+        if (isKvQuantFloatType(config->size.floatType))
+            writeZeroRangeVulkan(buffers[i].get(), 0u, config->size.nBytes);
     }
 
     std::vector<NnByte *> ropeOpConfigs;
@@ -1315,7 +1332,16 @@ NnVulkanDeviceData::~NnVulkanDeviceData() {
     pipes.clear();
     buffers.clear();
     internalBuffers.clear();
+    retiredBuffers.clear();
     VULKAN_TRACE("Destroyed device data");
+}
+
+// Drops buffer objects replaced by an earlier convertKvBufferPair(). The caller
+// must have made the device idle first: destruction is only ordered against
+// queue work, not against descriptor sets, and every segment rebuilds its
+// descriptors in refreshPointers() before the next dispatch.
+void NnVulkanDeviceData::reclaimRetiredBuffers() {
+    retiredBuffers.clear();
 }
 
 NnSize3D NnVulkanDeviceData::resolveBufferSize(NnPointerConfig *config) {
@@ -1418,6 +1444,16 @@ void NnVulkanDevice::setPartitionPlan(const NnUnevenPartitionPlan *plan) {
     data.setPartitionPlan(plan);
 }
 
+NnUint NnVulkanDevice::getKvKSealedThrough(NnUint bufferIndex, NnUint slotId) const {
+    const unsigned long long key = ((unsigned long long)bufferIndex << 32) | (unsigned long long)slotId;
+    const auto it = kvKSealedThrough.find(key);
+    return it != kvKSealedThrough.end() ? it->second : 0u;
+}
+
+void NnVulkanDevice::setKvKSealedThrough(NnUint bufferIndex, NnUint slotId, NnUint sealedThrough) {
+    kvKSealedThrough[((unsigned long long)bufferIndex << 32) | (unsigned long long)slotId] = sealedThrough;
+}
+
 NnUint NnVulkanDevice::maxNThreads() {
     // Segment compute stays on thread 0; additional threads parallelize the
     // per-peer socket exchanges in sync steps.
@@ -1425,10 +1461,224 @@ NnUint NnVulkanDevice::maxNThreads() {
     return nThreads == 0u ? 1u : nThreads;
 }
 
+void NnVulkanDevice::synchronize() {
+    // Wait on the compute queue rather than the whole device: that is where
+    // every segment's command buffer is submitted, and it is the narrowest
+    // fence that still makes a bracketed op's kernels complete.
+    context.queue.waitIdle();
+}
+
 NnDeviceSegment *NnVulkanDevice::createSegment(NnUint segmentIndex) {
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
     return new NnVulkanDeviceSegment(this, &context, &copier, &bufferFactory, &data, netConfig, segmentIndex, segmentConfig, netExecution);
 };
+
+// Chunked helpers for convertKvBufferPair(): every temporary buffer is bounded
+// by one K group, one V row or one 64 KiB zero-fill page, so a conversion never
+// materializes a full [seqLen, kvDim] FP32 tensor.
+bool NnVulkanDevice::convertKvBufferPair(NnUint kBufferIndex, NnUint vBufferIndex, const NnSize3D &newKSize, const NnSize3D &newVSize, NnUint kvWidth, NnUint kvSlotCount, NnUint filledThrough) {
+    if (nodeConfig == nullptr || kBufferIndex >= nodeConfig->nBuffers || vBufferIndex >= nodeConfig->nBuffers) return false;
+    const NnSize3D &kOld = nodeConfig->buffers[kBufferIndex].size;
+    const NnSize3D &vOld = nodeConfig->buffers[vBufferIndex].size;
+    const NnFloatType srcType = kOld.floatType;
+    const NnFloatType dstType = newKSize.floatType;
+    if (srcType == dstType) return false;
+    if (vOld.floatType != srcType || newVSize.floatType != dstType) return false;
+    if (kvWidth == 0u || kvSlotCount == 0u || (kvWidth % KV_QUANT_GROUP_SIZE) != 0u) return false;
+
+    const bool srcQuant = isKvQuantFloatType(srcType);
+    const bool dstQuant = isKvQuantFloatType(dstType);
+    // Same conversion matrix as the CPU/CUDA backends: Q2 -> Q4 re-packing,
+    // quant -> F_32 promotion and F_32 -> quant demotion. Q4 -> Q2 is rejected
+    // because Q4 codes carry more precision than Q2 can represent.
+    if (srcQuant && dstQuant && !(srcType == F_Q2_KV && dstType == F_Q4_KV)) return false;
+
+    const NnUint seqLen = (NnUint)((NnSize)newVSize.y / (NnSize)kvSlotCount);
+    if (seqLen == 0u || (NnSize)seqLen * (NnSize)kvSlotCount != (NnSize)newVSize.y) return false;
+    const NnUint filled = filledThrough < seqLen ? filledThrough : seqLen;
+
+    const NnSize metaBytes = kvCacheKMetaBytes();
+    const NnUint group32 = KV_QUANT_GROUP_SIZE;
+
+    NnVulkanBuffer *oldK = data.resolveBufferByIndex(kBufferIndex);
+    NnVulkanBuffer *oldV = data.resolveBufferByIndex(vBufferIndex);
+    if (oldK == nullptr || oldV == nullptr) return false;
+
+    context.device.waitIdle();
+
+    std::unique_ptr<NnVulkanBuffer> newK = bufferFactory.create(
+        nodeConfig->buffers[kBufferIndex].name, newKSize.nBytes,
+        newKSize.z == 1u, vk::BufferUsageFlagBits::eStorageBuffer, false);
+    std::unique_ptr<NnVulkanBuffer> newV = bufferFactory.create(
+        nodeConfig->buffers[vBufferIndex].name, newVSize.nBytes,
+        newVSize.z == 1u, vk::BufferUsageFlagBits::eStorageBuffer, false);
+    if (!newK || !newV) return false;
+
+    writeZeroRangeVulkan(newK.get(), 0u, newKSize.nBytes);
+    writeZeroRangeVulkan(newV.get(), 0u, newVSize.nBytes);
+
+    const NnSize q2RowBytes = getBytes(F_Q2_KV, kvWidth);
+    const NnSize q4RowBytes = getBytes(F_Q4_KV, kvWidth);
+    const NnSize f32RowBytes = (NnSize)kvWidth * sizeof(float);
+
+    for (NnUint slot = 0u; slot < kvSlotCount; ++slot) {
+        if (srcQuant && dstQuant) {
+            // ---- Q2 -> Q4: K groups re-pack one group at a time, the FP32
+            // residual window copies row by row, V rows re-pack block by block.
+            const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+            const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+            const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+            const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+            const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+            const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+            const NnSize srcSlotBase = (NnSize)slot * srcPerSlot;
+            const NnSize dstSlotBase = (NnSize)slot * dstPerSlot;
+
+            std::uint32_t sealedSrc = 0u;
+            oldK->read((NnByte *)&sealedSrc, srcSlotBase, sizeof(sealedSrc));
+            const NnUint nSealedGroups = (std::min(sealedSrc, (std::uint32_t)filled)) / group32;
+            if (nSealedGroups > dstNGroups) return false;
+
+            std::vector<NnByte> srcGroup((size_t)srcGroupBytes);
+            std::vector<NnByte> dstGroup((size_t)dstGroupBytes);
+            for (NnUint g = 0u; g < nSealedGroups; ++g) {
+                const NnSize srcOffset = srcSlotBase + metaBytes + (NnSize)g * srcGroupBytes;
+                oldK->read(srcGroup.data(), srcOffset, srcGroupBytes);
+                convertKGroupQ2ToQ4(srcGroup.data(), kvWidth, dstGroup.data(), kvWidth, kvWidth);
+                newK->write(dstGroup.data(), dstSlotBase + metaBytes + (NnSize)g * dstGroupBytes, dstGroupBytes);
+            }
+            const std::uint32_t sealedDst = (std::uint32_t)(nSealedGroups * group32);
+            newK->write((const NnByte *)&sealedDst, dstSlotBase, sizeof(sealedDst));
+
+            std::vector<NnByte> residualRow((size_t)f32RowBytes);
+            for (NnUint t = 0u; t < group32; ++t) {
+                oldK->read(residualRow.data(),
+                    srcSlotBase + metaBytes + (NnSize)srcNGroups * srcGroupBytes + (NnSize)t * f32RowBytes,
+                    f32RowBytes);
+                newK->write(residualRow.data(),
+                    dstSlotBase + metaBytes + (NnSize)dstNGroups * dstGroupBytes + (NnSize)t * f32RowBytes,
+                    f32RowBytes);
+            }
+
+            std::vector<NnByte> srcRow((size_t)q2RowBytes);
+            std::vector<NnByte> dstRow((size_t)q4RowBytes);
+            for (NnUint r = 0u; r < filled; ++r) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                oldV->read(srcRow.data(), row * q2RowBytes, q2RowBytes);
+                convertQ2KvVToQ4KvV((const NnBlockQ2Kv *)srcRow.data(), (NnBlockQ4Kv *)dstRow.data(), kvWidth);
+                newV->write(dstRow.data(), row * q4RowBytes, q4RowBytes);
+            }
+        } else if (srcQuant) {
+            // ---- quant -> F_32 promotion: sealed groups expand one group at a
+            // time into FP32 token rows, the open tail copies from the residual
+            // window, V rows dequantize one row at a time.
+            const NnSize srcPerSlot = (NnSize)kOld.nBytesXY;
+            const NnSize srcGroupBytes = kvCacheKGroupBytes(srcType, kvWidth);
+            const NnUint srcNGroups = (NnUint)(((NnSize)kOld.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / srcGroupBytes);
+            const NnSize srcSlotBase = (NnSize)slot * srcPerSlot;
+            const NnSize dstSlotBase = (NnSize)slot * (NnSize)seqLen * f32RowBytes;
+
+            std::uint32_t sealedSrc = 0u;
+            oldK->read((NnByte *)&sealedSrc, srcSlotBase, sizeof(sealedSrc));
+            const NnUint nSealedGroups = (std::min(sealedSrc, (std::uint32_t)filled)) / group32;
+
+            std::vector<NnByte> srcGroup((size_t)srcGroupBytes);
+            std::vector<float> groupRows((size_t)group32 * kvWidth);
+            for (NnUint g = 0u; g < nSealedGroups; ++g) {
+                oldK->read(srcGroup.data(), srcSlotBase + metaBytes + (NnSize)g * srcGroupBytes, srcGroupBytes);
+                convertKGroupKvToF32(srcType, srcGroup.data(), kvWidth, groupRows.data(), kvWidth, kvWidth, group32);
+                newK->write((const NnByte *)groupRows.data(),
+                    dstSlotBase + (NnSize)(g * group32) * f32RowBytes,
+                    (NnSize)group32 * f32RowBytes);
+            }
+            std::vector<NnByte> tailRow((size_t)f32RowBytes);
+            for (NnUint r = nSealedGroups * group32; r < filled; ++r) {
+                oldK->read(tailRow.data(),
+                    srcSlotBase + metaBytes + (NnSize)srcNGroups * srcGroupBytes + (NnSize)(r % group32) * f32RowBytes,
+                    f32RowBytes);
+                newK->write(tailRow.data(), dstSlotBase + (NnSize)r * f32RowBytes, f32RowBytes);
+            }
+
+            const NnSize srcRowBytes = getBytes(srcType, kvWidth);
+            std::vector<NnByte> srcRow((size_t)srcRowBytes);
+            std::vector<float> dstRow((size_t)kvWidth);
+            for (NnUint r = 0u; r < filled; ++r) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                oldV->read(srcRow.data(), row * srcRowBytes, srcRowBytes);
+                if (srcType == F_Q4_KV)
+                    dequantizeQ4KvVToF32((const NnBlockQ4Kv *)srcRow.data(), dstRow.data(), kvWidth, 1u, 0u);
+                else
+                    dequantizeQ2KvVToF32((const NnBlockQ2Kv *)srcRow.data(), dstRow.data(), kvWidth, 1u, 0u);
+                newV->write((const NnByte *)dstRow.data(), row * f32RowBytes, f32RowBytes);
+            }
+        } else {
+            // ---- F_32 -> quant demotion: full K groups seal straight from the
+            // FP32 rows, the remaining tail lands in the new residual window and
+            // V rows quantize one row at a time.
+            const NnUint nFullGroups = filled / group32;
+            const NnSize dstPerSlot = (NnSize)newKSize.nBytesXY;
+            const NnSize dstGroupBytes = kvCacheKGroupBytes(dstType, kvWidth);
+            const NnUint dstNGroups = (NnUint)(((NnSize)newKSize.x - metaBytes - kvCacheKResidualBytes(kvWidth)) / dstGroupBytes);
+            if (nFullGroups > dstNGroups) return false;
+            const NnSize srcSlotBase = (NnSize)slot * (NnSize)seqLen * f32RowBytes;
+            const NnSize dstSlotBase = (NnSize)slot * dstPerSlot;
+
+            std::vector<float> groupRows((size_t)group32 * kvWidth);
+            std::vector<NnByte> dstGroup((size_t)dstGroupBytes);
+            for (NnUint g = 0u; g < nFullGroups; ++g) {
+                oldK->read((NnByte *)groupRows.data(),
+                    srcSlotBase + (NnSize)(g * group32) * f32RowBytes,
+                    (NnSize)group32 * f32RowBytes);
+                if (dstType == F_Q4_KV)
+                    sealKGroupF32ToQ4Kv(groupRows.data(), kvWidth, dstGroup.data(), kvWidth, 0u, kvWidth);
+                else
+                    sealKGroupF32ToQ2Kv(groupRows.data(), kvWidth, dstGroup.data(), kvWidth, 0u, kvWidth);
+                newK->write(dstGroup.data(), dstSlotBase + metaBytes + (NnSize)g * dstGroupBytes, dstGroupBytes);
+            }
+            const std::uint32_t sealedDst = (std::uint32_t)(nFullGroups * group32);
+            newK->write((const NnByte *)&sealedDst, dstSlotBase, sizeof(sealedDst));
+
+            std::vector<NnByte> tailRow((size_t)f32RowBytes);
+            for (NnUint r = nFullGroups * group32; r < filled; ++r) {
+                oldK->read(tailRow.data(), srcSlotBase + (NnSize)r * f32RowBytes, f32RowBytes);
+                newK->write(tailRow.data(),
+                    dstSlotBase + metaBytes + (NnSize)dstNGroups * dstGroupBytes + (NnSize)(r % group32) * f32RowBytes,
+                    f32RowBytes);
+            }
+
+            std::vector<float> srcRow((size_t)kvWidth);
+            const NnSize dstRowBytes = getBytes(dstType, kvWidth);
+            std::vector<NnByte> dstRow((size_t)dstRowBytes);
+            for (NnUint r = 0u; r < filled; ++r) {
+                const NnSize row = (NnSize)slot * (NnSize)seqLen + (NnSize)r;
+                oldV->read((NnByte *)srcRow.data(), row * f32RowBytes, f32RowBytes);
+                if (dstType == F_Q4_KV)
+                    quantizeF32ToQ4KvV(srcRow.data(), (NnBlockQ4Kv *)dstRow.data(), kvWidth, 1u, 0u);
+                else
+                    quantizeF32ToQ2KvV(srcRow.data(), (NnBlockQ2Kv *)dstRow.data(), kvWidth, 1u, 0u);
+                newV->write(dstRow.data(), row * dstRowBytes, dstRowBytes);
+            }
+        }
+    }
+
+    context.device.waitIdle();
+    // Park the old buffer objects: segment descriptor sets still reference them
+    // until the next refreshPointers() rebuild, which frees them afterwards.
+    data.retiredBuffers.push_back(std::move(data.buffers[kBufferIndex]));
+    data.retiredBuffers.push_back(std::move(data.buffers[vBufferIndex]));
+    data.buffers[kBufferIndex] = std::move(newK);
+    data.buffers[vBufferIndex] = std::move(newV);
+    nodeConfig->buffers[kBufferIndex].size = newKSize;
+    nodeConfig->buffers[vBufferIndex].size = newVSize;
+    // Reseed the host-side seal cursor mirror: the new K cache holds exactly the
+    // groups that were sealed before conversion, and slot cursors restart there.
+    for (NnUint slot = 0u; slot < kvSlotCount; ++slot) {
+        const NnUint sealedGroups = (filled / KV_QUANT_GROUP_SIZE);
+        setKvKSealedThrough(kBufferIndex, slot, sealedGroups * KV_QUANT_GROUP_SIZE);
+    }
+    planEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return true;
+}
 
 static const char *getSmallKQ80Q40MatmulShaderFileName() {
     return "matmul-forward-q80-q40-f32-smallk.spv";
@@ -1458,6 +1708,8 @@ static const char *getShaderFileName(const NnOpCode opCode, const NnOpQuantType 
     }
     if (opCode == OP_MULTIHEAD_ATT) {
         if (quantType == F32_F32_F32) return "multi-head-att-forward-f32-f32.spv";
+        if (quantType == F32_Q4KV_F32) return "multi-head-att-forward-f32-q4kv.spv";
+        if (quantType == F32_Q2KV_F32) return "multi-head-att-forward-f32-q2kv.spv";
     }
     if (opCode == OP_RMS_NORM) {
         if (quantType == F32_F32_F32) return "rms-norm-forward-f32-f32-f32.spv";
@@ -1477,12 +1729,15 @@ static const char *getShaderFileName(const NnOpCode opCode, const NnOpQuantType 
     if (opCode == OP_CAST) {
         if (quantType == F32_F32_F32) return "cast-forward-f32-f32.spv";
         if (quantType == F32_F32_Q80) return "cast-forward-f32-q80.spv";
+        if (quantType == Q80_Q80_F32) return "cast-forward-q80-f32.spv";
     }
     if (opCode == OP_REPEAT_Z) {
         if (quantType == F32_F32_Q80) return "repeatz-forward-f32-q80.spv";
     }
     if (opCode == OP_SHIFT) {
         if (quantType == F32_F32_F32) return "shift-forward-f32-f32.spv";
+        if (quantType == F32_F32_Q4KV) return "shift-forward-f32-q4kv.spv";
+        if (quantType == F32_F32_Q2KV) return "shift-forward-f32-q2kv.spv";
     }
     if (opCode == OP_SOFTMAX) {
         if (quantType == F32_F32_F32) return "softmax-forward-f32-f32.spv";
@@ -1492,6 +1747,116 @@ static const char *getShaderFileName(const NnOpCode opCode, const NnOpQuantType 
     }
     throw std::invalid_argument(std::string("Unsupported shader: ") + opCodeToString(opCode) + "/" + opQuantTypeToString(quantType));
 }
+
+// Quantized K cache geometry shared by resolveShaderConstants() and forward().
+// A K slot is [meta 64B][nGroups * groupBytes][32 * kvWidth * 4B residual] and
+// a quantized V cache holds one block row per token.
+typedef struct {
+    bool active;         // true when this op targets a quantized KV cache
+    bool asValue;        // V (per-token blocks) rather than K (sealed groups)
+    NnUint nCols;        // per-batch input row width in channels
+    NnUint kvWidth;      // destination row width in channels
+    NnUint nGroups;      // sealed 32-token groups per K slot (0 on the V path)
+    NnUint kPerSlotBytes; // K slot byte extent (0 on the V path)
+    NnUint vRowsPerSlot; // quantized V token rows per request slot
+    NnUint vRowBytes;    // quantized V row byte extent
+} NnVulkanKvPlan;
+
+static NnVulkanKvPlan emptyKvPlan() {
+    NnVulkanKvPlan plan;
+    plan.active = false;
+    plan.asValue = false;
+    plan.nCols = 0u;
+    plan.kvWidth = 0u;
+    plan.nGroups = 0u;
+    plan.kPerSlotBytes = 0u;
+    plan.vRowsPerSlot = 0u;
+    plan.vRowBytes = 0u;
+    return plan;
+}
+
+static NnVulkanKvPlan resolveVulkanKvShiftPlan(NnVulkanDeviceData *data, const NnOpConfig *opConfig, const NnSize3D &inputSize, const NnSize3D &outputSize) {
+    NnVulkanKvPlan plan = emptyKvPlan();
+    if (opConfig->code != OP_SHIFT || opConfig->config == nullptr) return plan;
+    const NnFloatType kvType = outputSize.floatType;
+    if (!isKvQuantFloatType(kvType)) return plan;
+    const NnShiftOpCodeConfig *config = (const NnShiftOpCodeConfig *)opConfig->config;
+
+    // inputSize for a batched pointer spans every batch row, so the per-row
+    // channel count has to come from the batch width instead.
+    plan.active = true;
+    plan.nCols = data->resolveBufferBatchWidth(const_cast<NnPointerConfig *>(&opConfig->input));
+    plan.kvWidth = (config->dstRowStride == 0u) ? plan.nCols : config->dstRowStride;
+    plan.asValue = (config->kvRole == (NnUint)KV_ROLE_V) ||
+        (config->kvRole == (NnUint)KV_ROLE_NONE && (NnSize)outputSize.x == (NnSize)plan.kvWidth);
+    if (!plan.asValue) {
+        const NnSize groupBytes = kvCacheKGroupBytes(kvType, plan.kvWidth);
+        const NnSize residualBytes = kvCacheKResidualBytes(plan.kvWidth);
+        const NnSize perSlotBytes = (NnSize)outputSize.x;
+        plan.kPerSlotBytes = (NnUint)perSlotBytes;
+        plan.nGroups = (perSlotBytes > kvCacheKMetaBytes() + residualBytes)
+            ? (NnUint)((perSlotBytes - kvCacheKMetaBytes() - residualBytes) / groupBytes)
+            : 0u;
+    }
+    return plan;
+}
+
+static NnVulkanKvPlan resolveVulkanKvAttentionPlan(NnVulkanDeviceData *data, const NnOpConfig *opConfig) {
+    NnVulkanKvPlan plan = emptyKvPlan();
+    if (opConfig->code != OP_MULTIHEAD_ATT || opConfig->config == nullptr) return plan;
+    const NnMultiHeadAttOpConfig *config = (const NnMultiHeadAttOpConfig *)opConfig->config;
+    const NnSize3D *keySize = data->getBufferSize(config->keyCacheBufferIndex);
+    const NnSize3D *valueSize = data->getBufferSize(config->valueCacheBufferIndex);
+    if (keySize == nullptr || valueSize == nullptr) return plan;
+    const NnFloatType kvType = keySize->floatType;
+    if (!isKvQuantFloatType(kvType) || valueSize->floatType != kvType) return plan;
+
+    const NnUint kvSlotCount = (keySize->y != 0u) ? keySize->y : 1u;
+    if (valueSize->x == 0u || (NnSize)valueSize->y % (NnSize)kvSlotCount != 0u) return plan;
+
+    plan.active = true;
+    plan.kvWidth = valueSize->x;
+    plan.kPerSlotBytes = keySize->x;
+    plan.nGroups = (config->seqLen + KV_QUANT_GROUP_SIZE - 1u) / KV_QUANT_GROUP_SIZE;
+    plan.vRowsPerSlot = (NnUint)((NnSize)valueSize->y / (NnSize)kvSlotCount);
+    plan.vRowBytes = (NnUint)getBytes(kvType, plan.kvWidth);
+    return plan;
+}
+
+// Single entry point for the quantized-KV geometry of any op. OP_MULTIHEAD_ATT
+// reads its K/V caches through the op config (it has no weight tensor), while
+// OP_SHIFT derives the layout from its destination pointer, so both have to be
+// routed to their own resolver here instead of assuming the shift layout.
+static NnVulkanKvPlan resolveVulkanKvOpPlan(
+    NnVulkanDeviceData *data,
+    const NnOpConfig *opConfig,
+    const NnSize3D &inputSize,
+    const NnSize3D &outputSize
+) {
+    if (opConfig->code == OP_MULTIHEAD_ATT)
+        return resolveVulkanKvAttentionPlan(data, opConfig);
+    return resolveVulkanKvShiftPlan(data, opConfig, inputSize, outputSize);
+}
+
+// KIVI-style KV caches ride in the middle quant slot for OP_MULTIHEAD_ATT
+// (the op has no weight tensor), so the regular <input>_<weight>_<output>
+// derivation has to be redirected to the cache element type.
+static NnOpQuantType resolveVulkanOpQuantType(
+    NnVulkanDeviceData *data,
+    const NnOpConfig *opConfig,
+    const NnSize3D &inputSize,
+    const NnSize3D &outputSize
+) {
+    const NnVulkanKvPlan attPlan = resolveVulkanKvAttentionPlan(data, opConfig);
+    if (attPlan.active) {
+        const NnMultiHeadAttOpConfig *config = (const NnMultiHeadAttOpConfig *)opConfig->config;
+        const NnSize3D *keySize = data->getBufferSize(config->keyCacheBufferIndex);
+        return getOpQuantType(inputSize.floatType, keySize->floatType, outputSize.floatType);
+    }
+    return getOpQuantType(inputSize.floatType, opConfig->weightSize.floatType, outputSize.floatType);
+}
+
+static NnSize3D resolveShaderLogicalSize(NnVulkanDeviceData *data, NnPointerConfig *config);
 
 static void buildShaderLayout(std::vector<NnOpBufferAccess> &a, NnVulkanDeviceData *data, NnVulkanDeviceSegmentData *segmentData, NnUint opIndex, NnOpConfig *opConfig) {
     // input
@@ -1529,6 +1894,12 @@ static void buildShaderLayout(std::vector<NnOpBufferAccess> &a, NnVulkanDeviceDa
             const NnShiftOpCodeConfig *config = (NnShiftOpCodeConfig *)opConfig->config;
             a.push_back({ACCESS_READONLY, data->resolvePipeByIndex(config->indexPipeIndex)});
             a.push_back({ACCESS_READONLY, data->resolvePipeByIndex(config->slotPipeIndex)});
+            // Quantized K shifts additionally bind the per-batch seal cursor the
+            // host maintains (see kvCursorBefore()); the V path leaves it unused.
+            const NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
+            const NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
+            if (resolveVulkanKvOpPlan(data, opConfig, inputSize, outputSize).active)
+                a.push_back({ACCESS_IMMUTABLE, segmentData->resolveOpKvCursorVulkanBuffer(opIndex)});
         } break;
         case OP_ROPE: {
             const NnRopeOpConfig *config = (NnRopeOpConfig *)opConfig->config;
@@ -1621,6 +1992,7 @@ static std::vector<NnUint> resolveShaderConstants(
     const NnUint nBatches,
     const NnSize3D inputSize,
     const NnSize3D outputSize,
+    const NnVulkanKvPlan &kvPlan,
     const NnUint q40MatmulThreads = VULKAN_Q40_MATMUL_THREADS
 ) {
     std::vector<NnUint> consts;
@@ -1660,6 +2032,16 @@ static std::vector<NnUint> resolveShaderConstants(
         consts.push_back(inputSize.x);
         consts.push_back(config->k);
     }
+    if (kvPlan.active) {
+        // shift-forward-f32-{q4kv,q2kv} / multi-head-att-forward-f32-{q4kv,q2kv}
+        consts.push_back(kvPlan.kvWidth);
+        consts.push_back(kvPlan.nGroups);
+        consts.push_back(kvPlan.kPerSlotBytes);
+        if (opConfig->code == OP_MULTIHEAD_ATT) {
+            consts.push_back(kvPlan.vRowsPerSlot);
+            consts.push_back(kvPlan.vRowBytes);
+        }
+    }
     return consts;
 }
 
@@ -1690,13 +2072,25 @@ static bool shouldUseSmallKQ80Q40MatmulPipeline(
         (inputSize.x / Q80_BLOCK_SIZE) <= VULKAN_SMALLK_Q40_MATMUL_MAX_BLOCKS;
 }
 
-static NnUint resolveShaderNumberOfWorkGroupsX(const NnOpConfig *opConfig, const NnSize3D inputSize, const NnSize3D outputSize) {
+static NnUint resolveShaderNumberOfWorkGroupsX(const NnOpConfig *opConfig, const NnSize3D inputSize, const NnSize3D outputSize, const NnVulkanKvPlan &kvPlan) {
+    if (kvPlan.active) {
+        // Quantized KV shaders always use local_size_x = 32 workers, each
+        // owning one 32-channel block; the MHA one uses the head count.
+        if (opConfig->code == OP_MULTIHEAD_ATT)
+            return ((const NnMultiHeadAttOpConfig *)opConfig->config)->nHeads0;
+        return kvPlan.nCols / KV_QUANT_GROUP_SIZE;
+    }
     if (
         opConfig->code == OP_CAST ||
         opConfig->code == OP_REPEAT_Z
     ) {
         if (outputSize.floatType == F_Q80) {
             return outputSize.x / Q80_BLOCK_SIZE;
+        } else if (inputSize.floatType == F_Q80) {
+            // Q80 -> F32 (pp_cast_in): one workgroup per input block, and input
+            // and output describe the same 32 channels, so this equals
+            // outputSize.x / Q80_BLOCK_SIZE.
+            return inputSize.x / Q80_BLOCK_SIZE;
         } else {
             constexpr NnUint chunkSize = 4u; // Shader constant
             return outputSize.x / chunkSize;
@@ -1829,7 +2223,8 @@ NnVulkanDeviceSegmentData::NnVulkanDeviceSegmentData(NnVulkanBufferFactory *buff
     data(data),
     batchInfoBufferIndex(segmentConfig->nOps, UINT32_MAX),
     weightBufferIndex(segmentConfig->nOps, UINT32_MAX),
-    configBufferIndex(segmentConfig->nOps, UINT32_MAX)
+    configBufferIndex(segmentConfig->nOps, UINT32_MAX),
+    kvCursorBufferIndex(segmentConfig->nOps, UINT32_MAX)
 {
     for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
         NnOpConfig *opConfig = &segmentConfig->ops[opIndex];
@@ -1862,6 +2257,17 @@ NnVulkanDeviceSegmentData::NnVulkanDeviceSegmentData(NnVulkanBufferFactory *buff
             configBuffer->write(opConfig->config);
             configBufferIndex[opIndex] = data->internalBuffers.size() - 1;
         }
+        if (opConfig->code == OP_SHIFT && opConfig->configSize > 0) {
+            // One cursor word per batch entry plus a tail word holding the live
+            // batch count; both are rewritten every forward.
+            const NnSize cursorWords = (NnSize)std::max<NnUint>(nBatches, 1u) + 1u;
+            data->internalBuffers.push_back(
+                bufferFactory->create("kvCursor", sizeof(NnUint) * cursorWords, false, vk::BufferUsageFlagBits::eStorageBuffer, false)
+            );
+            std::vector<NnUint> zeros((size_t)cursorWords, 0u);
+            data->internalBuffers.back()->write((NnByte *)zeros.data());
+            kvCursorBufferIndex[opIndex] = data->internalBuffers.size() - 1;
+        }
     }
 }
 
@@ -1880,6 +2286,11 @@ NnVulkanBuffer *NnVulkanDeviceSegmentData::resolveOpWeightVulkanBuffer(NnUint op
     return data->internalBuffers[weightBufferIndex[opIndex]].get();
 }
 
+NnVulkanBuffer *NnVulkanDeviceSegmentData::resolveOpKvCursorVulkanBuffer(NnUint opIndex) {
+    assert(kvCursorBufferIndex[opIndex] != UINT32_MAX);
+    return data->internalBuffers[kvCursorBufferIndex[opIndex]].get();
+}
+
 NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulkanContext *context, NnVulkanStagingCopier *copier, NnVulkanBufferFactory *bufferFactory, NnVulkanDeviceData *data, NnNetConfig *netConfig, NnUint segmentIndex, NnSegmentConfig *segmentConfig, NnNetExecution *netExecution) :
     context(context),
     copier(copier),
@@ -1889,6 +2300,7 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
     segmentConfig(segmentConfig),
     netExecution(netExecution),
     ownerDevice(ownerDevice),
+    bufferFactory(bufferFactory),
     shaderModules(segmentConfig->nOps),
     descriptorSets(segmentConfig->nOps),
     descriptorSetLayouts(segmentConfig->nOps),
@@ -1896,11 +2308,32 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
     pipelines(segmentConfig->nOps),
     smallKMatmulShaderModules(segmentConfig->nOps),
     smallKMatmulPipelines(segmentConfig->nOps),
-    buffersToSync(segmentConfig->nOps)
+    buffersToSync(segmentConfig->nOps),
+    opInputTypes(segmentConfig->nOps, F_UNK),
+    opOutputTypes(segmentConfig->nOps, F_UNK),
+    opBoundBuffers(segmentConfig->nOps),
+    computeResourcesReady(false),
+    lastBatchSize(0u),
+    commandBufferDirty(true)
 {
     this->segmentData.reset(new NnVulkanDeviceSegmentData(bufferFactory, data, segmentConfig, netExecution->nBatches));
-    this->lastBatchSize = 0;
-    this->commandBufferDirty = true;
+    initComputeResources(bufferFactory);
+}
+
+// Build every Vulkan object owned by this segment: pipelines, descriptor sets,
+// the pipeline cache, the fence and the reusable command buffer. Split out of
+// the constructor so refreshPointers() can rebuild them after buffers were
+// replaced or an op's quantization type changed.
+void NnVulkanDeviceSegment::initComputeResources(NnVulkanBufferFactory *bufferFactory) {
+    (void)bufferFactory;
+    computeResourcesReady = false;
+    lastBatchSize = 0u;
+    commandBufferDirty = true;
+    for (NnUint i = 0; i < segmentConfig->nOps; ++i) {
+        opInputTypes[i] = F_UNK;
+        opOutputTypes[i] = F_UNK;
+        opBoundBuffers[i].clear();
+    }
 
     bool hasVulkanComputeOps = false;
     for (NnUint i = 0; i < segmentConfig->nOps; ++i) {
@@ -1910,6 +2343,7 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
         }
     }
     if (!hasVulkanComputeOps) {
+        computeResourcesReady = false;
         return;
     }
 
@@ -1929,18 +2363,20 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
         if (isVulkanControlOp(opConfig->code)) {
             continue;
         }
-        NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
-        NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
-        NnOpQuantType opQuant = getOpQuantType(
-            inputSize.floatType,
-            opConfig->weightSize.floatType,
-            outputSize.floatType
-        );
+        const NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
+        const NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
+        const NnVulkanKvPlan kvPlan = resolveVulkanKvOpPlan(data, opConfig, inputSize, outputSize);
+        const NnOpQuantType opQuant = resolveVulkanOpQuantType(data, opConfig, inputSize, outputSize);
         const char *shaderFileName = getShaderFileName(opConfig->code, opQuant);
 
         buildShaderLayout(opBufferAccesses[opIndex], data, segmentData.get(), opIndex, opConfig);
+        opInputTypes[opIndex] = inputSize.floatType;
+        opOutputTypes[opIndex] = outputSize.floatType;
+        opBoundBuffers[opIndex].clear();
+        for (NnOpBufferAccess &access : opBufferAccesses[opIndex])
+            opBoundBuffers[opIndex].push_back(access.buffer);
 
-        constants[opIndex] = resolveShaderConstants(opConfig, netConfig->nBatches, inputSize, outputSize);
+        constants[opIndex] = resolveShaderConstants(opConfig, netConfig->nBatches, inputSize, outputSize, kvPlan);
         fillSpecializationInfo(specEntries[opIndex], specInfos[opIndex], constants[opIndex]);
 
         vk::ShaderModule shaderModule = createShaderModule(context, shaderFileName);
@@ -1961,6 +2397,7 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
                 netConfig->nBatches,
                 inputSize,
                 outputSize,
+                kvPlan,
                 VULKAN_SMALLK_Q40_MATMUL_THREADS
             );
             fillSpecializationInfo(
@@ -1981,7 +2418,7 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
             smallKMatmulShaderCreateInfos[opIndex] = smallKShaderCreateInfo;
         }
 
-        VULKAN_TRACE("Segment %d, opIndex: %d, buffers: %zu", segmentIndex, opIndex, opBufferAccesses.size());
+        VULKAN_TRACE("Segment %d, opIndex: %d, buffers: %zu", segmentIndex, opIndex, opBufferAccesses[opIndex].size());
     }
 
     NnUint nUniformBuffers = 0;
@@ -2031,7 +2468,7 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
         descriptorPoolSizes.push_back(vk::DescriptorPoolSize(vk::DescriptorType::eUniformBuffer, 1));
 
     vk::DescriptorPoolCreateInfo descriptorPoolCreateInfo(
-        vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet, 
+        vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
         segmentConfig->nOps,
         descriptorPoolSizes.size(),
         descriptorPoolSizes.data()
@@ -2100,25 +2537,89 @@ NnVulkanDeviceSegment::NnVulkanDeviceSegment(NnVulkanDevice *ownerDevice, NnVulk
     commandBuffer = cmdBuffers.front();
 
     resolveBuffersToSync(buffersToSync, opBufferAccesses);
+    computeResourcesReady = true;
+}
+
+// Tear down everything initComputeResources() built. The caller must make the
+// device idle first; refreshPointers() does that before rebuilding.
+void NnVulkanDeviceSegment::destroyComputeResources() {
+    if (commandBuffer) {
+        context->device.freeCommandBuffers(context->commandPool, 1, &commandBuffer);
+        commandBuffer = vk::CommandBuffer();
+    }
+    if (descriptorPool) {
+        context->device.destroyDescriptorPool(descriptorPool);
+        descriptorPool = vk::DescriptorPool();
+    }
+    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
+        if (smallKMatmulPipelines[opIndex]) {
+            context->device.destroyPipeline(smallKMatmulPipelines[opIndex]);
+            smallKMatmulPipelines[opIndex] = vk::Pipeline();
+        }
+        if (pipelines[opIndex]) {
+            context->device.destroyPipeline(pipelines[opIndex]);
+            pipelines[opIndex] = vk::Pipeline();
+        }
+        if (pipelineLayouts[opIndex]) {
+            context->device.destroyPipelineLayout(pipelineLayouts[opIndex]);
+            pipelineLayouts[opIndex] = vk::PipelineLayout();
+        }
+    }
+    if (fence) {
+        context->device.destroyFence(fence);
+        fence = vk::Fence();
+    }
+    if (pipelineCache) {
+        context->device.destroyPipelineCache(pipelineCache);
+        pipelineCache = vk::PipelineCache();
+    }
+    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
+        if (descriptorSetLayouts[opIndex]) {
+            context->device.destroyDescriptorSetLayout(descriptorSetLayouts[opIndex]);
+            descriptorSetLayouts[opIndex] = vk::DescriptorSetLayout();
+        }
+        if (smallKMatmulShaderModules[opIndex]) {
+            context->device.destroyShaderModule(smallKMatmulShaderModules[opIndex]);
+            smallKMatmulShaderModules[opIndex] = vk::ShaderModule();
+        }
+        if (shaderModules[opIndex]) {
+            context->device.destroyShaderModule(shaderModules[opIndex]);
+            shaderModules[opIndex] = vk::ShaderModule();
+        }
+    }
+    descriptorSets.clear();
+    descriptorSets.resize(segmentConfig->nOps);
+    buffersToSync.assign(segmentConfig->nOps, std::vector<NnVulkanBuffer *>());
+    computeResourcesReady = false;
+    commandBufferDirty = true;
+    lastBatchSize = 0u;
+}
+
+// True when the pipeline set no longer matches the buffers / quantization types
+// the segment is supposed to run on. convertKvBufferPair() swaps buffers and
+// changes element types, so a refresh has to rebuild in that case.
+bool NnVulkanDeviceSegment::computeResourceSignatureChanged() const {
+    if (!computeResourcesReady) return true;
+    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
+        NnOpConfig *opConfig = &segmentConfig->ops[opIndex];
+        if (isVulkanControlOp(opConfig->code)) continue;
+        const NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
+        const NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
+        if (inputSize.floatType != opInputTypes[opIndex] || outputSize.floatType != opOutputTypes[opIndex])
+            return true;
+        std::vector<NnOpBufferAccess> accesses;
+        buildShaderLayout(accesses, data, segmentData.get(), opIndex, opConfig);
+        if (accesses.size() != opBoundBuffers[opIndex].size()) return true;
+        for (size_t i = 0; i < accesses.size(); ++i) {
+            if (accesses[i].buffer != opBoundBuffers[opIndex][i]) return true;
+        }
+    }
+    return false;
 }
 
 NnVulkanDeviceSegment::~NnVulkanDeviceSegment() {
     context->device.waitIdle();
-    if (commandBuffer) context->device.freeCommandBuffers(context->commandPool, 1, &commandBuffer);
-    if (descriptorPool) context->device.destroyDescriptorPool(descriptorPool);
-
-    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
-        if (smallKMatmulPipelines[opIndex]) context->device.destroyPipeline(smallKMatmulPipelines[opIndex]);
-        if (pipelines[opIndex]) context->device.destroyPipeline(pipelines[opIndex]);
-        if (pipelineLayouts[opIndex]) context->device.destroyPipelineLayout(pipelineLayouts[opIndex]);
-    }
-    if (fence) context->device.destroyFence(fence);
-    if (pipelineCache) context->device.destroyPipelineCache(pipelineCache);
-    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
-        if (descriptorSetLayouts[opIndex]) context->device.destroyDescriptorSetLayout(descriptorSetLayouts[opIndex]);
-        if (smallKMatmulShaderModules[opIndex]) context->device.destroyShaderModule(smallKMatmulShaderModules[opIndex]);
-        if (shaderModules[opIndex]) context->device.destroyShaderModule(shaderModules[opIndex]);
-    }
+    destroyComputeResources();
     VULKAN_TRACE("Destroyed segment");
 }
 
@@ -2163,27 +2664,79 @@ bool NnVulkanDeviceSegment::exportLayerKvRow(
         const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
         if (cfg == nullptr) continue;
 
+        // Full KV row width: quantized caches use the planner's kvStride and the
+        // legacy path falls back to kvDim0 for buffers allocated per node.
+        const NnUint kvWidthFull = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
+
         auto readOne = [&](NnUint bufIdx, std::vector<float> &dstRow, const char *tag) {
             if (bufIdx >= data->getBufferCount()) return;
             const NnSize3D *bSize = data->getBufferSize(bufIdx);
-            if (bSize == nullptr || bSize->floatType != F_32 || bSize->x == 0u || bSize->y == 0u) return;
-            if (position >= bSize->y) return;
+            if (bSize == nullptr || bSize->x == 0u || bSize->y == 0u) return;
+            const NnFloatType bType = bSize->floatType;
+            const bool quantCache = isKvQuantFloatType(bType);
+            if (!quantCache && bType != F_32) return;
+            if (position >= cfg->seqLen) return;
 
             const NnUint srcStart = partial ? rangeStart : cfg->kvStart;
             const NnUint dstStart = partial ? 0u : cfg->kvStart;
             const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
-            if (srcStart >= bSize->x || dstStart >= dstRow.size() || needLen == 0u) return;
-
-            const NnUint srcAvail = bSize->x - srcStart;
+            if (dstStart >= dstRow.size() || needLen == 0u) return;
+            // Quantized K caches are per-slot byte layouts, so bound reads by the
+            // KV row width instead of the raw buffer extent.
+            const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+            const NnUint srcAvail = (quantCache && isKCache)
+                ? (kvWidthFull > srcStart ? kvWidthFull - srcStart : 0u)
+                : (bSize->x > srcStart ? bSize->x - srcStart : 0u);
             const NnUint dstAvail = (NnUint)dstRow.size() - dstStart;
             const NnUint readLen = std::min(needLen, std::min(srcAvail, dstAvail));
             if (readLen == 0u) return;
 
             context->device.waitIdle();
             NnVulkanBuffer *buffer = data->resolveBufferByIndex(bufIdx);
-            const NnSize offset = ((NnSize)position * (NnSize)bSize->x + (NnSize)srcStart) * sizeof(float);
-            const NnSize nBytes = (NnSize)readLen * sizeof(float);
-            buffer->read((NnByte *)(dstRow.data() + dstStart), offset, nBytes);
+            if (bType == F_32) {
+                const NnSize offset = ((NnSize)position * (NnSize)bSize->x + (NnSize)srcStart) * sizeof(float);
+                buffer->read((NnByte *)(dstRow.data() + dstStart), offset, (NnSize)readLen * sizeof(float));
+            } else if (isKCache) {
+                // K: per-slot [meta][sealed SoA groups][FP32 residual], slot 0.
+                const NnSize perSlotBytes = (NnSize)bSize->x;
+                const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidthFull);
+                const NnSize residualBytes = kvCacheKResidualBytes(kvWidthFull);
+                if (perSlotBytes <= kvCacheKMetaBytes() + residualBytes) return;
+                const NnUint nGroups = (NnUint)((perSlotBytes - kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                const NnUint sealed = (ownerDevice != nullptr)
+                    ? ownerDevice->getKvKSealedThrough(bufIdx, 0u) : 0u;
+                if (position < sealed) {
+                    // Sealed token: read the owning group only and dequantize the
+                    // single row on the host.
+                    std::vector<NnByte> groupScratch((size_t)groupBytes);
+                    buffer->read(groupScratch.data(),
+                        (NnSize)kvCacheKMetaBytes() + (NnSize)(position / KV_QUANT_GROUP_SIZE) * groupBytes,
+                        groupBytes);
+                    dequantizeKRowFromGroup(
+                        bType, groupScratch.data(), kvWidthFull,
+                        srcStart, readLen, position % KV_QUANT_GROUP_SIZE,
+                        dstRow.data() + dstStart);
+                } else {
+                    const NnSize offset = (NnSize)kvCacheKMetaBytes() + (NnSize)nGroups * groupBytes
+                        + (NnSize)(position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidthFull * sizeof(float)
+                        + (NnSize)srcStart * sizeof(float);
+                    buffer->read((NnByte *)(dstRow.data() + dstStart), offset, (NnSize)readLen * sizeof(float));
+                }
+            } else {
+                // V: one quantized block row per token.
+                if ((srcStart % KV_QUANT_GROUP_SIZE) != 0u || (readLen % KV_QUANT_GROUP_SIZE) != 0u)
+                    throw std::runtime_error("Vulkan KV export requires 32-aligned V channel ranges");
+                const NnSize rowBytes = getBytes(bType, kvWidthFull);
+                const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                std::vector<NnByte> rowScratch((size_t)((readLen / KV_QUANT_GROUP_SIZE) * blockBytes));
+                buffer->read(rowScratch.data(),
+                    (NnSize)position * rowBytes + (NnSize)(srcStart / KV_QUANT_GROUP_SIZE) * blockBytes,
+                    (NnSize)rowScratch.size());
+                if (bType == F_Q4_KV)
+                    dequantizeQ4KvVToF32((const NnBlockQ4Kv *)rowScratch.data(), dstRow.data() + dstStart, readLen, 1u, 0u);
+                else
+                    dequantizeQ2KvVToF32((const NnBlockQ2Kv *)rowScratch.data(), dstRow.data() + dstStart, readLen, 1u, 0u);
+            }
             readAny = true;
 
             if (envFlagEnabled("EDGEVISOR_MIGRATION_VERBOSE_LOG")) {
@@ -2227,29 +2780,101 @@ bool NnVulkanDeviceSegment::applyTransferredKvRow(
         const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
         if (cfg == nullptr) continue;
 
+        const NnUint kvWidthFull = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
+
         auto writeOne = [&](NnUint bufIdx, const std::vector<float> &srcRow, const char *tag) {
             if (bufIdx >= data->getBufferCount()) return;
             const NnSize3D *bSize = data->getBufferSize(bufIdx);
-            if (bSize == nullptr || bSize->floatType != F_32 || bSize->x == 0u || bSize->y == 0u) return;
-            if (position >= bSize->y) return;
+            if (bSize == nullptr || bSize->x == 0u || bSize->y == 0u) return;
+            const NnFloatType bType = bSize->floatType;
+            const bool quantCache = isKvQuantFloatType(bType);
+            if (!quantCache && bType != F_32) return;
+            if (position >= cfg->seqLen) return;
 
-            const bool partial = rangeLen != 0u;
-            const NnUint dstStart = partial ? rangeStart : cfg->kvStart;
-            const NnUint srcStart = partial ? 0u : cfg->kvStart;
-            const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
-            if (srcStart >= srcRow.size() || dstStart >= bSize->x || needLen == 0u) return;
-
-            const NnUint srcAvail = (NnUint)srcRow.size() - srcStart;
-            const NnUint dstAvail = bSize->x - dstStart;
-            const NnUint writeLen = std::min(needLen, std::min(srcAvail, dstAvail));
+            const bool isPartial = rangeLen != 0u;
+            const NnUint dstStart = isPartial ? rangeStart : cfg->kvStart;
+            const NnUint srcStart = isPartial ? 0u : cfg->kvStart;
+            const NnUint needLen = isPartial ? rangeLen : cfg->kvDim0;
+            if (srcStart >= srcRow.size() || needLen == 0u) return;
+            // Quantized K caches are per-slot byte layouts, so bound writes by
+            // the KV row width instead of the raw buffer extent.
+            const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+            const NnUint dstAvail = (quantCache && isKCache)
+                ? (kvWidthFull > dstStart ? kvWidthFull - dstStart : 0u)
+                : (bSize->x > dstStart ? bSize->x - dstStart : 0u);
+            const NnUint writeLen = std::min(needLen, std::min((NnUint)srcRow.size() - srcStart, dstAvail));
             if (writeLen == 0u) return;
 
             context->device.waitIdle();
             NnVulkanBuffer *buffer = data->resolveBufferByIndex(bufIdx);
-            const NnSize offset = ((NnSize)position * (NnSize)bSize->x + (NnSize)dstStart) * sizeof(float);
-            const NnSize nBytes = (NnSize)writeLen * sizeof(float);
-            buffer->write((const NnByte *)(srcRow.data() + srcStart), offset, nBytes);
-            wroteAny = true;
+            if (bType == F_32) {
+                const NnSize offset = ((NnSize)position * (NnSize)bSize->x + (NnSize)dstStart) * sizeof(float);
+                buffer->write((const NnByte *)(srcRow.data() + srcStart), offset, (NnSize)writeLen * sizeof(float));
+                wroteAny = true;
+            } else if (isKCache) {
+                // K: read the seal cursor, unseal the owning group on rollback,
+                // drop the row into the FP32 residual window and re-seal once the
+                // group is complete. Slot 0.
+                const NnSize perSlotBytes = (NnSize)bSize->x;
+                const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidthFull);
+                const NnSize residualBytes = kvCacheKResidualBytes(kvWidthFull);
+                if (perSlotBytes <= kvCacheKMetaBytes() + residualBytes) return;
+                const NnUint nGroups = (NnUint)((perSlotBytes - kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                const NnUint g = position / KV_QUANT_GROUP_SIZE;
+                if (g >= nGroups) throw std::runtime_error("Vulkan KV apply position exceeds cache groups");
+
+                const NnSize groupsOffset = (NnSize)kvCacheKMetaBytes() + (NnSize)nGroups * groupBytes;
+                NnUint sealed = (ownerDevice != nullptr) ? ownerDevice->getKvKSealedThrough(bufIdx, 0u) : 0u;
+                if (position < sealed) {
+                    // Rollback: dequantize all 32 token rows of the group back
+                    // into the residual window, then rewind the cursor.
+                    std::vector<NnByte> groupScratch((size_t)groupBytes);
+                    buffer->read(groupScratch.data(),
+                        (NnSize)kvCacheKMetaBytes() + (NnSize)g * groupBytes, groupBytes);
+                    std::vector<float> groupRows((size_t)KV_QUANT_GROUP_SIZE * kvWidthFull, 0.0f);
+                    convertKGroupKvToF32(bType, groupScratch.data(), kvWidthFull,
+                        groupRows.data(), kvWidthFull, kvWidthFull, KV_QUANT_GROUP_SIZE);
+                    buffer->write((const NnByte *)groupRows.data(), groupsOffset, (NnSize)groupRows.size() * sizeof(float));
+                    sealed = g * KV_QUANT_GROUP_SIZE;
+                }
+
+                buffer->write((const NnByte *)(srcRow.data() + srcStart),
+                    groupsOffset + (NnSize)(position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidthFull * sizeof(float)
+                        + (NnSize)dstStart * sizeof(float),
+                    (NnSize)writeLen * sizeof(float));
+
+                if ((position % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+                    std::vector<float> groupRows((size_t)KV_QUANT_GROUP_SIZE * kvWidthFull, 0.0f);
+                    buffer->read((NnByte *)groupRows.data(), groupsOffset, (NnSize)groupRows.size() * sizeof(float));
+                    std::vector<NnByte> groupDst((size_t)groupBytes);
+                    if (bType == F_Q4_KV)
+                        sealKGroupF32ToQ4Kv(groupRows.data(), kvWidthFull, groupDst.data(), kvWidthFull, 0u, kvWidthFull);
+                    else
+                        sealKGroupF32ToQ2Kv(groupRows.data(), kvWidthFull, groupDst.data(), kvWidthFull, 0u, kvWidthFull);
+                    buffer->write(groupDst.data(), (NnSize)kvCacheKMetaBytes() + (NnSize)g * groupBytes, groupBytes);
+                    sealed = (g + 1u) * KV_QUANT_GROUP_SIZE;
+                }
+                const std::uint32_t sealedWord = (std::uint32_t)sealed;
+                buffer->write((const NnByte *)&sealedWord, 0u, sizeof(sealedWord));
+                if (ownerDevice != nullptr) ownerDevice->setKvKSealedThrough(bufIdx, 0u, sealed);
+                wroteAny = true;
+            } else {
+                // V: quantize the row into 32-channel blocks.
+                if ((dstStart % KV_QUANT_GROUP_SIZE) != 0u || (writeLen % KV_QUANT_GROUP_SIZE) != 0u)
+                    throw std::runtime_error("Vulkan KV apply requires 32-aligned V channel ranges");
+                const NnSize rowBytes = getBytes(bType, kvWidthFull);
+                const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                std::vector<float> rowCopy(srcRow.begin() + srcStart, srcRow.begin() + srcStart + writeLen);
+                std::vector<NnByte> rowScratch((size_t)((writeLen / KV_QUANT_GROUP_SIZE) * blockBytes));
+                if (bType == F_Q4_KV)
+                    quantizeF32ToQ4KvV(rowCopy.data(), (NnBlockQ4Kv *)rowScratch.data(), writeLen, 1u, 0u);
+                else
+                    quantizeF32ToQ2KvV(rowCopy.data(), (NnBlockQ2Kv *)rowScratch.data(), writeLen, 1u, 0u);
+                buffer->write(rowScratch.data(),
+                    (NnSize)position * rowBytes + (NnSize)(dstStart / KV_QUANT_GROUP_SIZE) * blockBytes,
+                    (NnSize)rowScratch.size());
+                wroteAny = true;
+            }
 
             if (envFlagEnabled("EDGEVISOR_MIGRATION_VERBOSE_LOG")) {
                 std::printf("🧩 [kv-write-gpu] node=%u seg=%u layer=%u pos=%u %sBuf=%u srcRange=[%u,%u) dstRange=[%u,%u) partial=%u\n",
@@ -2263,7 +2888,7 @@ bool NnVulkanDeviceSegment::applyTransferredKvRow(
                     (unsigned)(srcStart + writeLen),
                     (unsigned)dstStart,
                     (unsigned)(dstStart + writeLen),
-                    partial ? 1u : 0u);
+                    isPartial ? 1u : 0u);
                 std::fflush(stdout);
             }
         };
@@ -2274,11 +2899,47 @@ bool NnVulkanDeviceSegment::applyTransferredKvRow(
     return wroteAny;
 }
 
+// Builds the per-batch K seal cursor the quantized shift shaders consume. The
+// rule matches the shader exactly: a token at or past the cursor appends to the
+// residual ring and advances the cursor by 32 when it completes a group; a token
+// before the cursor unseals that group and rewinds the cursor to its start.
+// `sealedThrough` is advanced in place so callers can persist the post-batch
+// cursor for the next forward.
+static void buildKvCursorBefore(
+    const NnShiftOpCodeConfig *config,
+    const std::vector<NnUint> &positions,
+    const std::vector<NnUint> &slots,
+    std::vector<NnUint> &sealedThrough,
+    std::vector<NnUint> &cursorBefore
+) {
+    cursorBefore.resize(positions.size());
+    std::vector<NnUint> cursor = sealedThrough;
+    for (size_t b = 0; b < positions.size(); ++b) {
+        const NnUint slot = (config->kvSlotStride == 0u) ? 0u : slots[b];
+        NnUint &cur = cursor[slot];
+        const NnUint pos = positions[b];
+        cursorBefore[b] = cur;
+        if (pos < cur) cur = (pos / KV_QUANT_GROUP_SIZE) * KV_QUANT_GROUP_SIZE;
+        if ((pos % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u))
+            cur = ((pos / KV_QUANT_GROUP_SIZE) + 1u) * KV_QUANT_GROUP_SIZE;
+    }
+    sealedThrough = cursor;
+}
+
 void NnVulkanDeviceSegment::refreshPointers() {
     if (data == nullptr || segmentConfig == nullptr || segmentData == nullptr) return;
     const NnUnevenPartitionPlan *plan = (ownerDevice != nullptr) ? ownerDevice->getPartitionPlan() : data->getPartitionPlan();
     data->setPartitionPlan(plan);
     const NnUint nodeIndex = data->getNodeIndex();
+
+    // A KV buffer conversion (convertKvBufferPair) replaces the NnVulkanBuffer
+    // objects and changes element types, which invalidates every descriptor
+    // set, pipeline layout and specialization constant built from them.
+    if (computeResourceSignatureChanged()) {
+        context->device.waitIdle();
+        destroyComputeResources();
+        initComputeResources(bufferFactory);
+    }
 
     auto getSplitStart = [&](NnSliceTag tag, NnUint *outStart) -> bool {
         if (plan == nullptr || outStart == nullptr) return false;
@@ -2334,6 +2995,19 @@ void NnVulkanDeviceSegment::refreshPointers() {
             auto *cfg = (NnMulOpCodeConfig *)opConfig->config;
             if (const NnSize3D *multSize = data->getBufferSize(cfg->multiplierBufferIndex)) {
                 cfg->multiplierRowStride = multSize->x;
+            }
+        }
+
+        // Quantized K caches encode the per-slot byte stride in kvSlotStride;
+        // re-derive it after a buffer conversion changed the per-slot layout
+        // size. F_32 caches keep the element stride set by the planner.
+        if (opConfig->code == OP_SHIFT && opConfig->config != nullptr &&
+            opConfig->output.source == SRC_BUFFER &&
+            isKvQuantFloatType(outputSize.floatType)) {
+            auto *shiftCfgSync = (NnShiftOpCodeConfig *)opConfig->config;
+            if (shiftCfgSync->kvRole == (NnUint)KV_ROLE_K) {
+                if (const NnSize3D *kSize = data->getBufferSize(opConfig->output.pointerIndex))
+                    shiftCfgSync->kvSlotStride = (NnUint)kSize->x;
             }
         }
 
@@ -2496,6 +3170,67 @@ void NnVulkanDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint thre
         return;
     }
 
+    // Quantized K shifts need the per-batch seal cursor, which the host replays
+    // from the same rule the shader applies. Positions and slots are already
+    // host-authoritative (POS/SLOT pipes), so no device read-back is required.
+    for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
+        NnOpConfig *opConfig = &segmentConfig->ops[opIndex];
+        if (isVulkanControlOp(opConfig->code)) continue;
+        if (opConfig->config == nullptr || opConfig->code != OP_SHIFT) continue;
+        const NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
+        const NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
+        const NnVulkanKvPlan kvPlan = resolveVulkanKvOpPlan(data, opConfig, inputSize, outputSize);
+        if (!kvPlan.active || kvPlan.asValue) continue;
+        const NnShiftOpCodeConfig *shiftConfig = (const NnShiftOpCodeConfig *)opConfig->config;
+        if (opConfig->output.pointerIndex >= data->getBufferCount()) continue;
+
+        const NnSize3D *kSize = data->getBufferSize(opConfig->output.pointerIndex);
+        NnVulkanBuffer *kBuffer = data->resolveBufferByIndex(opConfig->output.pointerIndex);
+        if (kSize == nullptr || kBuffer == nullptr) continue;
+        const NnUint kvSlotCount = (kSize->y != 0u) ? kSize->y : 1u;
+
+        // Freshly allocated Vulkan memory has undefined contents, so the seal
+        // cursor is tracked on the host (starting at zero) rather than read
+        // back from each slot's meta header.
+        std::vector<NnUint> sealedThrough(kvSlotCount, 0u);
+        for (NnUint s = 0u; s < kvSlotCount; ++s)
+            sealedThrough[s] = (ownerDevice != nullptr)
+                ? ownerDevice->getKvKSealedThrough(opConfig->output.pointerIndex, s)
+                : 0u;
+
+        // kvSlotStride==0 is the single-slot form: every batch entry lands in
+        // slot 0, and the cursor buffer still has to carry the live batch count
+        // so the shader's batch loop runs at all.
+        std::vector<NnUint> positions(batchSize, 0u);
+        std::vector<NnUint> slots(batchSize, 0u);
+        const NnByte *posPipe = netExecution->pipes[shiftConfig->indexPipeIndex];
+        const NnByte *slotPipe = (shiftConfig->slotPipeIndex < netExecution->nPipes)
+            ? netExecution->pipes[shiftConfig->slotPipeIndex]
+            : nullptr;
+        for (NnUint b = 0u; b < batchSize; ++b) {
+            positions[b] = (NnUint)((const float *)posPipe)[b];
+            slots[b] = (shiftConfig->kvSlotStride != 0u && slotPipe != nullptr)
+                ? (NnUint)((const float *)slotPipe)[b]
+                : 0u;
+            if (slots[b] >= kvSlotCount) slots[b] = 0u;
+        }
+        std::vector<NnUint> cursorBefore;
+        buildKvCursorBefore(shiftConfig, positions, slots, sealedThrough, cursorBefore);
+        // buildKvCursorBefore() advances sealedThrough in place, so it now holds
+        // the post-batch cursor: record it for the next forward. This mirrors
+        // the value the shader publishes into each slot's meta[0].
+        if (ownerDevice != nullptr) {
+            for (NnUint s = 0u; s < kvSlotCount; ++s)
+                ownerDevice->setKvKSealedThrough(opConfig->output.pointerIndex, s, sealedThrough[s]);
+        }
+
+        // The tail word of the cursor buffer carries the live batch count.
+        cursorBefore.resize((size_t)netConfig->nBatches + 1u, 0u);
+        cursorBefore[netConfig->nBatches] = batchSize;
+        NnVulkanBuffer *cursorBuffer = segmentData->resolveOpKvCursorVulkanBuffer(opIndex);
+        cursorBuffer->write((const NnByte *)cursorBefore.data(), 0u, sizeof(NnUint) * cursorBefore.size());
+    }
+
     if (lastBatchSize != batchSize || commandBufferDirty) {
         lastBatchSize = batchSize;
         commandBufferDirty = false;
@@ -2533,6 +3268,7 @@ void NnVulkanDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint thre
             NnOpConfig *opConfig = &segmentConfig->ops[opIndex];
             const NnSize3D inputSize = resolveShaderLogicalSize(data, &opConfig->input);
             const NnSize3D outputSize = resolveShaderLogicalSize(data, &opConfig->output);
+            const NnVulkanKvPlan kvPlan = resolveVulkanKvOpPlan(data, opConfig, inputSize, outputSize);
             const bool useSmallKMatmul = shouldUseSmallKQ80Q40MatmulPipeline(
                 opConfig,
                 inputSize,
@@ -2552,8 +3288,13 @@ void NnVulkanDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint thre
                 {}
             );
 
-            const NnUint groupCountX = resolveShaderNumberOfWorkGroupsX(opConfig, inputSize, outputSize);
-            const NnUint groupCountY = batchSize;
+            const NnUint groupCountX = resolveShaderNumberOfWorkGroupsX(opConfig, inputSize, outputSize, kvPlan);
+            // Only the quantized K shift owns one 32-channel block per workgroup
+            // and iterates the batch inside the shader. The V shift, the
+            // quantized attention (one workgroup per head per batch entry) and
+            // every legacy shader dispatch one row per batch entry.
+            const bool serialBatchKvShift = kvPlan.active && !kvPlan.asValue && opConfig->code == OP_SHIFT;
+            const NnUint groupCountY = serialBatchKvShift ? 1u : batchSize;
             const NnUint groupCountZ = resolveShaderNumberOfWorkGroupsZ(opConfig, inputSize, outputSize);
 
             if (opConfig->code == OP_MATMUL && vulkanMatmulSelectDebugEnabled()) {

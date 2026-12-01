@@ -1,0 +1,4 @@
+model,arm,n_repeats,ttft_prefill_ms_median,ttft_prefill_ms_mean,tpot_ms_median,tpot_ms_mean,p95_itl_ms_median,p95_itl_ms_mean,wire_bytes_per_tok_median,wire_bytes_per_tok_mean,send_wire_bytes_total_median,send_wire_bytes_total_mean,compression_vs_f32
+qwen3-14b,f32,2,9837.8000,9837.8000,51.8490,51.8490,56.8815,56.8815,20480,20480,18677760,18677760,1
+qwen3-14b,dynamic,2,9987.3500,9987.3500,56.4840,56.4840,62.7735,62.7735,20480,20480,18679128,18679128,0.999927
+qwen3-14b,q80,2,9907.7000,9907.7000,52.5565,52.5565,58.0635,58.0635,5440,5440,4961280,4961280,3.7647

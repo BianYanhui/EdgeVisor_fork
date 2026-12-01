@@ -332,6 +332,86 @@ static float convertNormEpsilon(int value) {
     throw std::runtime_error("Unsupported norm epsilon");
 }
 
+// --kv-float-type / --shadow-kv-type value parsing, shared with the
+// environment forms (EDGEVISOR_KV_FLOAT_TYPE / EDGEVISOR_SHADOW_KV_TYPE).
+// `shadow` selects the shadow alias set, which accepts Q4 as well as Q2: a
+// shadow cache is either the same precision as the primary one (F32 / Q4) or
+// the cheap precision a takeover promotes away from (Q2). The primary cache
+// never quantizes to Q2 because it is the precision a takeover promotes *to*.
+NnFloatType parseKvFloatTypeValue(const char *text, bool shadow) {
+    if (text == nullptr) throw std::runtime_error("Missing KV float type");
+    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) return F_32;
+    if (std::strcmp(text, "q4") == 0 || std::strcmp(text, "q4_kv") == 0) return F_Q4_KV;
+    if (std::strcmp(text, "q2") == 0 || std::strcmp(text, "q2_kv") == 0) {
+        if (!shadow)
+            throw std::runtime_error("Primary KV type only supports f32 or q4 (got " + std::string(text) + ")");
+        return F_Q2_KV;
+    }
+    throw std::runtime_error(std::string(shadow ? "Invalid shadow KV type: " : "Invalid KV float type: ") + text);
+}
+
+// Environment form used by loadLlmHeader. An unparsable value would silently
+// build a different graph than the one the run asked for, so a header load
+// fails loudly unless `tolerateInvalid` is set (the CLI reports it instead).
+static NnFloatType parseKvFloatTypeEnv(const char *text, NnFloatType fallback, bool shadow) {
+    try {
+        return parseKvFloatTypeValue(text, shadow);
+    } catch (const std::exception &) {
+        throw std::runtime_error(std::string(shadow ? "EDGEVISOR_SHADOW_KV_TYPE" : "EDGEVISOR_KV_FLOAT_TYPE")
+            + " must be one of " + (shadow ? "f32, fp32, q4, q4_kv, q2, q2_kv" : "f32, fp32, q4, q4_kv")
+            + " (got " + text + ")");
+    }
+    return fallback;
+}
+
+// --pp-float-type / EDGEVISOR_PP_FLOAT_TYPE. Deliberately a separate parser
+// from the KV one: the PP wire format is an activation precision, so the KV
+// aliases (q4/q2) and the container types (q40/f16) are not valid here.
+//
+// "dynamic" / "auto" is a third *mode*, not a fourth precision: the graph is
+// built exactly like q80 (both casts exist, X_PP is allocated so the
+// 32-alignment guard applies) and the transport picks F32 or Q80 per token
+// from the measured link bandwidth.
+NnFloatType parsePpFloatTypeConfig(const char *text, NnFloatType *outType, bool *outDynamic) {
+    if (text == nullptr) throw std::runtime_error("Missing PP float type");
+    if (std::strcmp(text, "f32") == 0 || std::strcmp(text, "fp32") == 0) {
+        if (outType != nullptr) *outType = F_32;
+        if (outDynamic != nullptr) *outDynamic = false;
+        return F_32;
+    }
+    if (std::strcmp(text, "q80") == 0 || std::strcmp(text, "q8") == 0) {
+        if (outType != nullptr) *outType = F_Q80;
+        if (outDynamic != nullptr) *outDynamic = false;
+        return F_Q80;
+    }
+    if (std::strcmp(text, "dynamic") == 0 || std::strcmp(text, "auto") == 0) {
+        if (outType != nullptr) *outType = F_Q80;
+        if (outDynamic != nullptr) *outDynamic = true;
+        return F_Q80;
+    }
+    throw std::runtime_error(std::string("Invalid PP float type (expected f32, q80, dynamic or auto): ") + text);
+}
+
+NnFloatType parsePpFloatTypeValue(const char *text) {
+    return parsePpFloatTypeConfig(text, nullptr, nullptr);
+}
+
+// Environment form used by loadLlmHeader. Same contract as the KV one: an
+// unparsable value fails the header load rather than silently building a
+// different graph than the run asked for.
+static NnFloatType parsePpFloatTypeEnv(const char *text, bool *outDynamic = nullptr) {
+    try {
+        NnFloatType type = F_32;
+        bool dynamic = false;
+        parsePpFloatTypeConfig(text, &type, &dynamic);
+        if (outDynamic != nullptr) *outDynamic = dynamic;
+        return type;
+    } catch (const std::exception &) {
+        throw std::runtime_error(std::string("EDGEVISOR_PP_FLOAT_TYPE must be one of f32, fp32, q80, q8, dynamic, auto (got ")
+            + text + ")");
+    }
+}
+
 static NnSize calculateLayerBytes(LlmHeader* h, NnSize3D moeGateSize, NnSize3D rmsNormSize, NnSize3D qkRmsNormSize) {
     NnSize bytes = 0;
     // Q, K, V, WO
@@ -369,6 +449,13 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
     header.ropeScalingFactor = 1.0f;
     header.normEpsilon = 1e-5f;
     header.moeHiddenDim = 0u;
+    header.kvFloatType = F_32;
+    header.shadowKvType = F_32;
+    // The PP wire precision never follows weightType/syncType: a Q80 weight
+    // model still ships FP32 activations between stages unless the run asks
+    // for Q80 explicitly (--pp-float-type or EDGEVISOR_PP_FLOAT_TYPE).
+    header.ppFloatType = F_32;
+    header.ppDynamicMode = false;
 
     std::unique_ptr<FILE, int(*)(FILE *)> fdPtr(fopen(path, "rb"), fclose);
     FILE *fd = fdPtr.get();
@@ -438,7 +525,53 @@ LlmHeader loadLlmHeader(const char *path, const NnUint maxSeqLen, NnFloatType sy
 
     if (header.archType == QWEN3 || header.archType == QWEN3_MOE)
         header.ropeType = ROPE_FALCON;
+
+    // Mixed-precision KV from the environment. The CLI overrides these after
+    // loading; a caller that only has a header (worker temp net, probes) still
+    // builds the graph the root asked for.
+    if (const char *kvEnv = std::getenv("EDGEVISOR_KV_FLOAT_TYPE")) {
+        if (kvEnv[0] != '\0') header.kvFloatType = parseKvFloatTypeEnv(kvEnv, F_32, false);
+    }
+    if (const char *shadowEnv = std::getenv("EDGEVISOR_SHADOW_KV_TYPE")) {
+        if (shadowEnv[0] != '\0') header.shadowKvType = parseKvFloatTypeEnv(shadowEnv, F_32, true);
+    }
+    if (const char *ppEnv = std::getenv("EDGEVISOR_PP_FLOAT_TYPE")) {
+        if (ppEnv[0] != '\0') {
+            bool ppDynamic = false;
+            header.ppFloatType = parsePpFloatTypeEnv(ppEnv, &ppDynamic);
+            header.ppDynamicMode = ppDynamic;
+        }
+    }
     return header;
+}
+
+void makeKvCacheSizes(
+    NnFloatType kvType,
+    NnUint kvSlotCount,
+    NnUint seqLen,
+    NnUint kvWidth,
+    NnSize3D *outKSize,
+    NnSize3D *outVSize,
+    NnUint *outKSlotStride,
+    NnUint *outVSlotStride) {
+    const NnUint slots = std::max<NnUint>(1u, kvSlotCount);
+    if (isKvQuantFloatType(kvType)) {
+        // Quantized K is a per-slot byte blob, so its shift stride is bytes per
+        // slot; V stays a token-row matrix whose per-slot stride is seqLen.
+        const NnSize3D kSize = sizeKvCacheK(kvType, slots, seqLen, kvWidth);
+        const NnSize3D vSize = sizeKvCacheV(kvType, slots, seqLen, kvWidth);
+        if (outKSize != nullptr) *outKSize = kSize;
+        if (outVSize != nullptr) *outVSize = vSize;
+        if (outKSlotStride != nullptr) *outKSlotStride = (NnUint)kSize.x;
+        if (outVSlotStride != nullptr) *outVSlotStride = seqLen;
+        return;
+    }
+    const NnSize3D kSize = size2D(kvType, seqLen * slots, kvWidth);
+    const NnSize3D vSize = size2D(kvType, seqLen * slots, kvWidth);
+    if (outKSize != nullptr) *outKSize = kSize;
+    if (outVSize != nullptr) *outVSize = vSize;
+    if (outKSlotStride != nullptr) *outKSlotStride = seqLen * kvWidth;
+    if (outVSlotStride != nullptr) *outVSlotStride = seqLen * kvWidth;
 }
 
 void printLlmHeader(LlmHeader *header) {
@@ -506,9 +639,14 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
     n.moeGateSize = size2D(F_32, h->dim, h->nExperts);
     const NnUint kvSlotCount = n.maxActiveSeqs;
     NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nNodes); //KVslice
-    const NnUint kvSlotStride = h->seqLen * kvCacheSlice.kvDim0;
-    kvCacheSlice.keySize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvDim0);
-    kvCacheSlice.valueSize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvDim0);
+    // Primary K/V caches at the configured precision. `kvSlotStrideK` is only
+    // meaningful for a quantized K cache (bytes per slot); `kvSlotStrideV` is
+    // what the attention op needs (token rows per slot).
+    NnUint kvSlotStrideK = 0u;
+    NnUint kvSlotStrideV = 0u;
+    makeKvCacheSizes(h->kvFloatType, kvSlotCount, h->seqLen, kvCacheSlice.kvDim0,
+        &kvCacheSlice.keySize, &kvCacheSlice.valueSize, &kvSlotStrideK, &kvSlotStrideV);
+    const NnUint kvSlotStride = kvSlotStrideV;
     NnMultiHeadAttSlice multiHeadAttSlice = sliceMultiHeadAtt(h->nHeads, h->seqLen, nNodes, nBatches);
 
     n.qSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->qDim);
@@ -559,6 +697,8 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
     n.zqPipeIndex = zqPipeIndex;
     // Keep the same control pipe layout as the uneven build (unused in uniform mode).
     n.planPipeIndex = netBuilder.addPipe("PLN", size2D(F_32, nBatches, 8));
+    // This builder has no PP handoff, so the wire pipe is the activation pipe.
+    n.ppWirePipeIndex = n.xPipeIndex;
 
     n.kvAggKPipeIndex = (NnUint)-1;
     n.kvAggVPipeIndex = (NnUint)-1;
@@ -742,13 +882,13 @@ LlmNet buildLlmNet(LlmHeader *h, NnUint nNodes, NnUint nBatches, NnUint maxActiv
                 pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, kBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStride});
+                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStrideK, (NnUint)KV_ROLE_K});
             att.addOp(
                 OP_SHIFT, "block_shift_v", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, vTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, vBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStride});
+                NnShiftOpCodeConfig{n.positionPipeIndex, 0u, 0u, 0u, n.slotPipeIndex, kvSlotStrideV, (NnUint)KV_ROLE_V});
             att.addOp(
                 OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
                 pointerBatchedSliceConfig(SRC_BUFFER, zBufferIndex),
@@ -1098,10 +1238,37 @@ static NnNodeConfig buildLlmNodeInternal(
     // 2. 计算切分 (Slicing)
     const NnUint kvSlotCount = (n != nullptr) ? std::max<NnUint>(1u, n->maxActiveSeqs) : 1u;
     NnKvCacheSliceUneven kvCacheSlice = sliceKvCacheUneven(h->seqLen, h->headDim, plan, nodeIndex);
-    const NnUint localKvSlotStride = h->seqLen * kvCacheSlice.kvLen;
-    const NnUint fullKvSlotStride = h->seqLen * h->kvDim;
-    kvCacheSlice.keySize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvLen);
-    kvCacheSlice.valueSize = size2D(F_32, h->seqLen * kvSlotCount, kvCacheSlice.kvLen);
+    // Mixed-precision KV: the primary caches run at h->kvFloatType, the
+    // redundant/shadow copies at h->shadowKvType. Both cover the same channel
+    // width (full global KV when the stage keeps full attention buffers, else
+    // this node's KV slice), so the two sizes differ only in precision.
+    const NnUint kvWidth = fullAttBuffers ? h->kvDim : kvCacheSlice.kvLen;
+    if (isKvQuantFloatType(h->kvFloatType) || isKvQuantFloatType(h->shadowKvType)) {
+        if ((kvWidth % KV_QUANT_GROUP_SIZE) != 0u)
+            throw std::runtime_error("Mixed-precision KV requires a 32-aligned KV width (node "
+                + std::to_string((unsigned long)nodeIndex) + " width " + std::to_string((unsigned long)kvWidth) + ")");
+    }
+    NnUint primaryKSlotStride = 0u;
+    NnUint primaryVSlotStride = 0u;
+    NnUint shadowKSlotStride = 0u;
+    NnUint shadowVSlotStride = 0u;
+    NnSize3D primaryKSize = kvCacheSlice.keySize;
+    NnSize3D primaryVSize = kvCacheSlice.valueSize;
+    NnSize3D shadowKSize = kvCacheSlice.keySize;
+    NnSize3D shadowVSize = kvCacheSlice.valueSize;
+    makeKvCacheSizes(h->kvFloatType, kvSlotCount, h->seqLen, kvWidth,
+        &primaryKSize, &primaryVSize, &primaryKSlotStride, &primaryVSlotStride);
+    makeKvCacheSizes(h->shadowKvType, kvSlotCount, h->seqLen, kvWidth,
+        &shadowKSize, &shadowVSize, &shadowKSlotStride, &shadowVSlotStride);
+    kvCacheSlice.keySize = primaryKSize;
+    kvCacheSlice.valueSize = primaryVSize;
+    // K and V need different slot strides as soon as either cache is
+    // quantized: a KIVI K cache counts bytes per slot, a V cache counts token
+    // rows. Both collapse to seqLen * width at F32.
+    const NnUint localKSlotStride = primaryKSlotStride;
+    const NnUint fullKSlotStride = primaryKSlotStride;
+    const NnUint localVSlotStride = primaryVSlotStride;
+    const NnUint fullVSlotStride = primaryVSlotStride;
     NnMultiHeadAttSliceUneven multiHeadAttSlice = sliceMultiHeadAttUneven(nBatches, h->nHeads, h->seqLen, plan, nodeIndex);
     
     const NnDimSplit *residentHeadSplit = (stageFullWeights && plan->headComputeSplit.starts != nullptr)
@@ -1467,11 +1634,19 @@ static NnNodeConfig buildLlmNodeInternal(
     NnUint ppRecvHoldBufferIndex = 0u;
     if (!isFirstStage) {
         // 创建一个专门的 Segment 来处理接收
+        //
+        // Dynamic mode receives a framed packet whose wire kind is only known
+        // after the header is read, so the receiver always lands it in the Q80
+        // pipe and pp_cast_in dequantizes into X. `lastRecvPpWireMode` then
+        // tells the executor whether that cast is needed at all.
+        const bool ppWireQuant = (h->ppFloatType == F_Q80 || h->ppDynamicMode);
         NnSegmentConfigBuilder ppRecvSeg;
         
         // A. 接收 (仅 Stage Root 执行，在 Synchronizer 里判断)
-        // 数据写入 n->xPipeIndex (复用这个 Pipe 作为 Buffer)
-        ppRecvSeg.addSync(n->xPipeIndex, SYNC_PP_RECV);
+        // F_32: 数据写入 n->xPipeIndex (复用这个 Pipe 作为 Buffer)
+        // Q80: wire 字节先落在独立的 X_PP pipe (Q80 blocks)，由下一段的
+        //      pp_cast_in 反量化回 F_32 的 X，TP 广播仍在 F_32 上完成。
+        ppRecvSeg.addSync(ppWireQuant ? n->ppWirePipeIndex : n->xPipeIndex, SYNC_PP_RECV);
         
         // B. 广播 (Stage Root -> Stage Workers)
         // 因为 SYNC_PP_RECV 只有 Root 有数据，必须马上广播给 TP 组内的其他人
@@ -1479,9 +1654,45 @@ static NnNodeConfig buildLlmNodeInternal(
         // 或者简单点：PP 只支持 "Stage Root 也是 Cluster Root" 的情况？
         // 正确做法：修改 syncWithRoot 支持 group。
         // 暂时假设：Stage 内部使用 SYNC_WITH_ROOT 广播 (需要 syncWithRoot 支持局部广播)
-        ppRecvSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT); 
-
+        // Q80 下这条广播推迟到 pp_cast_in 之后，见下。
+        if (!ppWireQuant) ppRecvSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT); 
+        
         addSegmentLogged(ppRecvSeg, "pp_recv", startLayer);
+
+        if (ppWireQuant) {
+            // 段 2: 先在本节点把 X_PP (Q80) 反量化进 X (F_32)，再用 F_32 的
+            // SYNC_WITH_ROOT 把激活广播给同 stage 的 TP worker。TP 同步精度
+            // 保持 FP32 不变，只有跨 stage 的 wire 字节变成 Q80。
+            //
+            // Dynamic mode: an F32-framed packet already landed in X, so the
+            // cast must not run or it would overwrite the payload with a stale
+            // X_PP. The broadcast still has to run every token. A backend that
+            // executes a whole segment from its op-0 step (CUDA, Vulkan) cannot
+            // skip one op inside a segment, so the cast and the broadcast live
+            // in separate segments here and the executor gates the cast
+            // segment. The static Q80 graph keeps its single segment, so its
+            // graph and timing are unchanged.
+            if (h->ppDynamicMode) {
+                NnSegmentConfigBuilder ppCastInSeg;
+                ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
+                    pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                    pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+
+                NnSegmentConfigBuilder ppBroadcastSeg;
+                ppBroadcastSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
+                addSegmentLogged(ppBroadcastSeg, "pp_x_broadcast", startLayer);
+            } else {
+                NnSegmentConfigBuilder ppCastInSeg;
+                ppCastInSeg.addOp(OP_CAST, "pp_cast_in", startLayer,
+                    pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                    pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                ppCastInSeg.addSync(n->xPipeIndex, SYNC_WITH_ROOT);
+                addSegmentLogged(ppCastInSeg, "pp_cast_in", startLayer);
+            }
+        }
 
         // pp_cast_out reuses the X pipe for the outgoing activation. Left-boundary
         // shadow runs after that send, so it must read the activation that arrived
@@ -1582,12 +1793,13 @@ static NnNodeConfig buildLlmNodeInternal(
         assert(!useRecvHold || !isFirstStage);
         assert(!readFromStageCache || ppStageOutCacheBufferIndex != (NnUint)-1);
         allocateShadowScratchBuffers();
-        const NnUint redundantKBufferIndex = nodeBuilder.addBuffer(
-            "red_k",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.keySize);
-        const NnUint redundantVBufferIndex = nodeBuilder.addBuffer(
-            "red_v",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.valueSize);
+        // Redundant / shadow caches are allocated at h->shadowKvType (the
+        // cheap precision a takeover promotes away from). A takeover reuses
+        // these very buffer indices, so promoteShadowKvLayer resizes them in
+        // place and rescales both this segment's and the takeover segment's
+        // OP_SHIFT strides.
+        const NnUint redundantKBufferIndex = nodeBuilder.addBuffer("red_k", shadowKSize);
+        const NnUint redundantVBufferIndex = nodeBuilder.addBuffer("red_v", shadowVSize);
         if (layerKRegistry != nullptr && layerIndex < layerKRegistry->size()) {
             (*layerKRegistry)[layerIndex] = redundantKBufferIndex;
         }
@@ -1671,11 +1883,11 @@ static NnNodeConfig buildLlmNodeInternal(
             NnRopeOpConfig{h->ropeType, 0, n->positionPipeIndex, ropeCacheKBufferIndex, h->ropeScalingFactor, h->ropeScalingLowFreqFactor, h->ropeScalingHighFreqFactory, h->ropeScalingOrigMaxSeqLen, ropeSliceK});
 
         const NnShiftOpCodeConfig redShiftKCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, shadowKSlotStride, (NnUint)KV_ROLE_K}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, shadowKSlotStride, (NnUint)KV_ROLE_K};
         const NnShiftOpCodeConfig redShiftVCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, shadowVSlotStride, (NnUint)KV_ROLE_V}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, shadowVSlotStride, (NnUint)KV_ROLE_V};
         redAtt.addOp(OP_SHIFT, "block_shift_k", layerIndex,
             kTempSlicePtr, pointerRawConfig(SRC_BUFFER, redundantKBufferIndex),
             size0(), redShiftKCfg);
@@ -1795,7 +2007,7 @@ static NnNodeConfig buildLlmNodeInternal(
                 redundantVBufferIndex,
                 shadowScratch.att,
                 n->slotPipeIndex,
-                fullAttBuffers ? fullKvSlotStride : localKvSlotStride});
+                fullAttBuffers ? fullVSlotStride : localVSlotStride});
 
         if (shadowScratch.mhaOut != shadowScratch.mhaOutQ) {
             takeoverAtt.addOp(OP_CAST, "block_cast_y2", layerIndex,
@@ -1990,12 +2202,15 @@ static NnNodeConfig buildLlmNodeInternal(
     // 5. Layers Loop (PP: 只构建负责的层)
     for (NnUint layerIndex = startLayer; layerIndex < endLayer; layerIndex++) {
         // ... (这里的 K/V Buffer 是 Layer Local 的，需要 Slice 信息) ...
+        // Primary caches at h->kvFloatType: the local KV slice when this node
+        // owns only part of the KV heads, the full-width cache when the stage
+        // keeps full attention buffers.
         const NnUint kBufferIndex = nodeBuilder.addBuffer(
             "k",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.keySize);
+            fullAttBuffers ? primaryKSize : kvCacheSlice.keySize);
         const NnUint vBufferIndex = nodeBuilder.addBuffer(
             "v",
-            fullAttBuffers ? size2D(F_32, h->seqLen * kvSlotCount, h->kvDim) : kvCacheSlice.valueSize);
+            fullAttBuffers ? primaryVSize : kvCacheSlice.valueSize);
         if (layerKRegistry != nullptr && layerIndex < layerKRegistry->size()) {
             (*layerKRegistry)[layerIndex] = kBufferIndex;
         }
@@ -2083,11 +2298,11 @@ static NnNodeConfig buildLlmNodeInternal(
         att.addOp(OP_ROPE, "block_rope_k", layerIndex, kTempSlicePtr, kTempSlicePtr, size0(), NnRopeOpConfig{h->ropeType, 0, n->positionPipeIndex, ropeCacheKBufferIndex, h->ropeScalingFactor, h->ropeScalingLowFreqFactor, h->ropeScalingHighFreqFactory, h->ropeScalingOrigMaxSeqLen, ropeSliceK});
 
         const NnShiftOpCodeConfig shiftKCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? kSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKSlotStride, (NnUint)KV_ROLE_K}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKSlotStride, (NnUint)KV_ROLE_K};
         const NnShiftOpCodeConfig shiftVCfg = fullAttBuffers
-            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullKvSlotStride}
-            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localKvSlotStride};
+            ? NnShiftOpCodeConfig{n->positionPipeIndex, enableKvRedundancy ? vSlice.inStart : kvCacheSlice.kvStart, h->kvDim, enableKvRedundancy ? 0u : h->headDim, n->slotPipeIndex, fullVSlotStride, (NnUint)KV_ROLE_V}
+            : NnShiftOpCodeConfig{n->positionPipeIndex, 0u, 0u, 0u, n->slotPipeIndex, localVSlotStride, (NnUint)KV_ROLE_V};
         att.addOp(OP_SHIFT, "block_shift_k", layerIndex, kTempSlicePtr, pointerRawConfig(SRC_BUFFER, kBufferIndex), size0(), shiftKCfg);
         att.addOp(OP_SHIFT, "block_shift_v", layerIndex, vTempSlicePtr, pointerRawConfig(SRC_BUFFER, vBufferIndex), size0(), shiftVCfg);
 
@@ -2135,7 +2350,7 @@ static NnNodeConfig buildLlmNodeInternal(
                 vBufferIndex,
                 attBufferIndex,
                 n->slotPipeIndex,
-                fullAttBuffers ? fullKvSlotStride : localKvSlotStride});
+                fullAttBuffers ? fullVSlotStride : localVSlotStride});
 
 #if EDGEVISOR_DEBUG_ATTN
         printf(" [Node %u DEBUG] MHA: nHeads=%u nHeads0=%u qStart=%u qSliceD0=%u kvStart=%u kvDim0=%u kvStride=%u%s\n",
@@ -2395,13 +2610,43 @@ static NnNodeConfig buildLlmNodeInternal(
             }
         }
 
-        NnSegmentConfigBuilder ppSendSeg;
-        ppSendSeg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
-            pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
-            pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
-            size0(), NnCastOpCodeConfig{});
-        ppSendSeg.addSync(n->xPipeIndex, SYNC_PP_SEND);
-        addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        if (h->ppDynamicMode) {
+            // Each cast gets its own one-op segment. A backend that runs a whole
+            // segment from its op-0 step can then be gated per cast without
+            // losing the other one, and the timing bracket stays one cast wide.
+            NnSegmentConfigBuilder ppCastQ80Seg;
+            ppCastQ80Seg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            addSegmentLogged(ppCastQ80Seg, "pp_cast_out", (endLayer > 0u ? endLayer - 1u : 0u));
+
+            NnSegmentConfigBuilder ppCastF32Seg;
+            ppCastF32Seg.addOp(OP_CAST, "pp_cast_out_f32", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->xPipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            addSegmentLogged(ppCastF32Seg, "pp_cast_out_f32", (endLayer > 0u ? endLayer - 1u : 0u));
+
+            NnSegmentConfigBuilder ppSendSeg;
+            // The send always names X: for an F32 token that pipe *is* the
+            // payload, and for a Q80 token the blocks are already in X_PP.
+            ppSendSeg.addSync(n->xPipeIndex, SYNC_PP_SEND);
+            addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        } else {
+            NnSegmentConfigBuilder ppSendSeg;
+            // The cast target is the wire pipe: X when the activation stays FP32
+            // (the historical graph), X_PP when it ships as Q80. Because the cast
+            // and the sync name the same pipe, a right-boundary splice that re-runs
+            // pp_cast_out on its own emits the Q80 bytes too, and the snapshot
+            // saveLastPpActivation keeps is already wire-format for failover replay.
+            ppSendSeg.addOp(OP_CAST, "pp_cast_out", endLayer-1,
+                pointerBatchConfig(SRC_BUFFER, ppStageOutCacheBufferIndex),
+                pointerBatchConfig(SRC_PIPE, n->ppWirePipeIndex),
+                size0(), NnCastOpCodeConfig{});
+            ppSendSeg.addSync(n->ppWirePipeIndex, SYNC_PP_SEND);
+            addSegmentLogged(ppSendSeg, "pp_send", (endLayer > 0u ? endLayer - 1u : 0u));
+        }
     }
 
     // 6. End Segment (Final Norm & Logits)
@@ -2818,6 +3063,25 @@ LlmNet buildLlmNetUneven(LlmHeader *h, NnUint nNodes, NnUint nBatches, const NnU
     n.zqPipeIndex = netBuilder.addPipe("ZQ", size2D(h->syncType, nBatches, h->dim * nNodes)); // Safe size
     // Control pipe for hard migration barrier/apply (CPU-only test hook)
     n.planPipeIndex = netBuilder.addPipe("PLN", size2D(F_32, nBatches, 8));
+    // PP activation wire pipe. F_32 reuses X, so a default run allocates
+    // nothing extra and every graph index stays exactly as it was. Q80 needs
+    // its own pipe because X must stay FP32: the in-stage activation, the
+    // shadow/takeover scratch and the rollback path all read and write the
+    // FP32 bytes, and a Q80 X would change all of them at once.
+    //
+    // ppDynamicMode is built as the Q80 graph plus an extra F32 cast on the
+    // send side: X_PP exists (and the 32-alignment guard applies) because the
+    // transport may pick Q80 for any given token.
+    n.ppWirePipeIndex = n.xPipeIndex;
+    if (h->ppFloatType == F_Q80 || h->ppDynamicMode) {
+        if ((h->dim % Q80_BLOCK_SIZE) != 0u) {
+            throw std::runtime_error("PP Q80 activation requires a 32-aligned model dim (dim "
+                + std::to_string((unsigned long)h->dim) + ")");
+        }
+        n.ppWirePipeIndex = netBuilder.addPipe("X_PP", size2D(F_Q80, nBatches, h->dim));
+    } else if (h->ppFloatType != F_32) {
+        throw std::runtime_error("Unsupported PP float type for the activation wire");
+    }
 
     n.kvAggKPipeIndex = (NnUint)-1;
     n.kvAggVPipeIndex = (NnUint)-1;

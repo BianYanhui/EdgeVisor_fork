@@ -180,6 +180,23 @@ struct NnCommProfileStats {
     std::uint64_t syncSteps = 0;
 };
 
+static constexpr NnUint NN_PP_DYNAMIC_MAGIC = 0x50504459u; // 'YDPP' little-endian
+
+// Wire kind carried by an NnPpDynamicHeader. Named so the send / receive /
+// controller code does not have to spell 0 and 1 out at every use.
+enum NnPpWireKind : NnUint {
+    NN_PP_WIRE_F32 = 0u,
+    NN_PP_WIRE_Q80 = 1u,
+};
+
+// 8-byte framing header prepended to a PP activation when and only when the run
+// asked for --pp-float-type dynamic. The static f32/q80 paths never write it, so
+// their wire format stays byte-for-byte what it was.
+struct NnPpDynamicHeader {
+    NnUint magic;    // NN_PP_DYNAMIC_MAGIC
+    NnUint wireKind; // NnPpWireKind
+};
+
 class NnNetwork {
 private:
     int *sockets;
@@ -205,6 +222,14 @@ private:
     std::atomic<std::uint64_t> commWriteManyCalls{0};
     std::atomic<std::uint64_t> commReadManyCalls{0};
     std::atomic<std::uint64_t> commSyncSteps{0};
+    // PP activation wire traffic. Counted only when a hop actually hands bytes
+    // to the network (sendPpToNext / recvPpFromPrev), so a non-PP run pays two
+    // relaxed atomic adds per token at most. `wireBytes` is the byte count the
+    // graph put on the wire, which is what makes the FP32 vs Q80 ratio visible.
+    std::atomic<std::uint64_t> ppSendCalls_{0};
+    std::atomic<std::uint64_t> ppSendWireBytes_{0};
+    std::atomic<std::uint64_t> ppRecvCalls_{0};
+    std::atomic<std::uint64_t> ppRecvWireBytes_{0};
 
     // Delivery probe state. The dead stage's successor answers the question on
     // its own stream; the root records that answer instead of guessing.
@@ -221,6 +246,141 @@ private:
         NnUint deadNode = 0u;
         NnUint sourceNode = 0u;
     };
+
+    // ---- Real-time bandwidth-adaptive PP activation (--pp-float-type dynamic)
+    //
+    // The PP sender owns the decision: it measures how long the handoff really
+    // took, folds in TCP_INFO's delivery rate, and picks the wire kind for the
+    // *next* token. The receiver only reads the framing header the sender wrote.
+    //
+    // Everything here is inert unless the graph was built with ppDynamicMode:
+    // the static f32/q80 paths never call into this block, so they cost neither
+    // a clock sample nor a syscall.
+    bool ppDynamicEnabled_ = false;
+    bool ppDynamicConfigLoaded_ = false;
+    // True once the pipe geometry is known (setPpDynamicPipe resolves it from
+    // the node config the first time a PP sync runs).
+    bool ppDynamicReady_ = false;
+    NnUint ppDynamicDim_ = 0u;
+    NnUint ppDynamicF32Pipe_ = (NnUint)-1;
+    NnUint ppDynamicQ80Pipe_ = (NnUint)-1;
+    NnSize ppDynamicF32PerBatch_ = 0u;
+    NnSize ppDynamicQ80PerBatch_ = 0u;
+    NnSize ppDynamicF32Bytes_ = 0u;
+    NnSize ppDynamicQ80Bytes_ = 0u;
+    // Link thresholds (Mbps) and the hysteresis state machine.
+    double ppBwLowMbps_ = 400.0;
+    double ppBwHighMbps_ = 700.0;
+    // EWMA of the measured link bandwidth, in Mbps. Zero until the first sample.
+    double ppBwEwmaMbps_ = 0.0;
+    // Current wire kind: 0 = F_32, 1 = Q80. Chosen for the token in flight by
+    // decideNextPpSendMode and held until the send completes.
+    NnUint ppSendWireMode_ = 0u;
+    // Wire kind of the packet recvPpFromPrev last accepted.
+    NnUint lastRecvPpWireMode_ = 0u;
+    // Set when the executor wants its cast-gating state to follow the
+    // controller. Null for a run with no executor (a bare transport test).
+    NnPpDynamicState *ppDynamicState_ = nullptr;
+    // Consecutive samples above ppBwHighMbps_. Climbing back to F32 needs two,
+    // so a single burst cannot flip the format back and forth.
+    NnUint ppUpSwitchStreak_ = 0u;
+    double ppLastRttUs_ = 0.0;
+    double ppLastSampleMbps_ = 0.0;
+    // Transition + byte accounting, reported by [pp-dynamic-summary].
+    NnUint ppDynamicDownSwitches_ = 0u;
+    NnUint ppDynamicUpSwitches_ = 0u;
+    NnUint ppDynamicF32Sends_ = 0u;
+    NnUint ppDynamicQ80Sends_ = 0u;
+    NnUint ppDynamicF32Recvs_ = 0u;
+    NnUint ppDynamicQ80Recvs_ = 0u;
+    NnUint ppDynamicSamples_ = 0u;
+    unsigned long long ppDynamicF32WireBytes_ = 0ull;
+    unsigned long long ppDynamicQ80WireBytes_ = 0ull;
+    // Optional, reproducible link schedule: "pos:mbps,pos:mbps,...". When set,
+    // sendPpDynamicToNode paces the write so the measured duration reflects
+    // that bandwidth, which lets a bandwidth-drop experiment run without root
+    // tc.
+    bool ppSimLinkConfigured_ = false;
+    // Set once the schedule env has been read, so a static run with no schedule
+    // costs one bool check per PP send and nothing else.
+    bool ppSimLinkConfigLoaded_ = false;
+    std::vector<NnUint> ppSimLinkPos_;
+    std::vector<double> ppSimLinkMbps_;
+    // Live execution the transport resolves the two payload pipes from. Set by
+    // the synchronizer right before it runs a PP sync, so the sender never has
+    // to trust the sync's own buffer (which names only one of the two pipes).
+    NnNetExecution *ppDynamicExecution_ = nullptr;
+    void initPpDynamicConfig();
+    // Loads EDGEVISOR_PP_SIM_LINK_SCHEDULE only. Kept separate from the full
+    // dynamic config so a static f32 / q80 run can pace its PP handoffs on the
+    // same simulated link without paying for the controller's thresholds or
+    // touching its state. One getenv on the first PP send, then a bool check.
+    void initPpSimLinkConfig();
+    // One write path for every PP activation mode. When the simulated link
+    // schedule names a rate for `position`, the payload is written in chunks
+    // paced at that rate, so a static f32 / q80 handoff and a dynamic one see
+    // exactly the same link. With no schedule set this is a single write().
+    void writePacedToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                          NnSize nBytes, NnUint position);
+    // Resolves the two PP payload buffers for this token out of the live
+    // execution and the pipe indices the synchronizer registered. Returns false
+    // when the geometry is not known yet (a node with no PP hop, or the very
+    // first sync before setPpDynamicPipes ran).
+    bool resolvePpDynamicBuffers(NnByte **f32Ptr, NnSize *f32Bytes,
+                                 NnByte **q80Ptr, NnSize *q80Bytes);
+
+public:
+    // --pp-float-type dynamic: called by the graph builder/executor once the
+    // node config is known so the transport can size the two payloads.
+    void setPpDynamicMode(bool enabled) {
+        ppDynamicEnabled_ = enabled;
+        initPpDynamicConfig();
+    }
+    bool ppDynamicMode() const { return ppDynamicEnabled_; }
+    // Static f32 / q80 PP handoff. Identical to sendToNode() until
+    // EDGEVISOR_PP_SIM_LINK_SCHEDULE is set, at which point the write is paced
+    // on the same simulated link the dynamic controller uses. Kept on the class
+    // so the dead-peer handling stays one implementation.
+    void sendPpStaticToNode(NnUint targetNodeIndex, NnUint myNodeIndex, const void *data,
+                            NnSize size, NnUint position);
+    bool ppDynamicPipesReady() const { return ppDynamicEnabled_ && ppDynamicReady_; }
+    void setPpDynamicPipes(NnUint f32Pipe, NnUint q80Pipe, NnUint dim);
+    void setPpDynamicExecution(NnNetExecution *execution) { ppDynamicExecution_ = execution; }
+    // Resolves both payload pipes by name ("X" and "X_PP") from the graph this
+    // node was built with, and binds the live execution. Idempotent, so the
+    // synchronizer can call it on its first PP sync.
+    void setPpDynamicPipesFromGraph(NnNetConfig *netConfig, NnNetExecution *execution);
+    // Lets the controller drive the executor's cast gate. The executor passes
+    // its own NnPpDynamicState, so the mode the send uses and the cast chosen
+    // for the next token are the same number.
+    void setPpDynamicState(NnPpDynamicState *state) {
+        ppDynamicState_ = state;
+        if (state != nullptr) state->active.store(ppDynamicEnabled_ ? 1u : 0u, std::memory_order_relaxed);
+    }
+    NnUint getPpSendWireMode() const { return ppSendWireMode_; }
+    NnUint getLastRecvPpWireMode() const { return lastRecvPpWireMode_; }
+    // Dynamic PP handoff: frames the payload of `wireKind` with the 8-byte
+    // header, writes it to the next stage (optionally paced by the simulated
+    // link schedule), measures the transfer, folds in TCP_INFO and updates the
+    // wire-mode decision. Returns the wire kind chosen for the next token.
+    NnUint sendPpDynamicToNode(NnUint targetNodeIndex, NnUint myNodeIndex, NnUint position,
+                               NnByte *f32Ptr, NnSize f32Bytes,
+                               NnByte *q80Ptr, NnSize q80Bytes);
+    // Dynamic PP receive: reads the header, verifies it, then reads the payload
+    // into the buffer that matches the wire kind. Returns the wire kind.
+    NnUint recvPpDynamicFromNode(NnUint sourceNodeIndex, NnUint myNodeIndex,
+                                 NnByte *f32Ptr, NnSize f32Bytes,
+                                 NnByte *q80Ptr, NnSize q80Bytes);
+    // Folds one completed send into the EWMA and applies the hysteresis rules.
+    // Returns the wire kind chosen for the next token.
+    NnUint notePpSendSample(NnUint position, NnUint wireKind, NnSize wireBytes,
+                            double elapsedUs, double deliveryRateBps, double rttUs,
+                            double simulatedMbps = 0.0);
+    void notePpRecvWireKind(NnUint wireKind);
+    // Wire kind the next send should use, as latched by the last sample.
+    NnUint decideNextPpSendMode(NnUint position);
+
+private:
     std::vector<PpDeliveryNeedNote> ppDeliveryNeedNotes_;
     NnPpDeliveryHaveFn ppDeliveryHaveFn_ = nullptr;
     void *ppDeliveryHaveContext_ = nullptr;
@@ -298,9 +458,78 @@ public:
     void saveLastPpActivation(const void *data, NnSize size);
     void noteLastPpActivation(const void *data, NnSize size) { saveLastPpActivation(data, size); }
     bool hasLastPpActivation() const { return !lastPpActivation_.empty(); }
+    // PP activation wire accounting (see ppSendCalls_). Reset by resetStats()
+    // alongside the general comm counters.
+    struct NnPpCommStats {
+        unsigned long long sendCalls;
+        unsigned long long sendWireBytes;
+        unsigned long long recvCalls;
+        unsigned long long recvWireBytes;
+    };
+    NnPpCommStats getPpCommStats() const {
+        NnPpCommStats stats;
+        stats.sendCalls = ppSendCalls_.load(std::memory_order_relaxed);
+        stats.sendWireBytes = ppSendWireBytes_.load(std::memory_order_relaxed);
+        stats.recvCalls = ppRecvCalls_.load(std::memory_order_relaxed);
+        stats.recvWireBytes = ppRecvWireBytes_.load(std::memory_order_relaxed);
+        return stats;
+    }
+    void resetPpCommStats() {
+        ppSendCalls_.store(0u, std::memory_order_relaxed);
+        ppSendWireBytes_.store(0u, std::memory_order_relaxed);
+        ppRecvCalls_.store(0u, std::memory_order_relaxed);
+        ppRecvWireBytes_.store(0u, std::memory_order_relaxed);
+    }
     // A downstream stage says it lacks this position. Recorded by the worker
     // frame pump on the root, consumed by the next delivery probe.
     void notePpDeliveryNeed(NnUint position, NnUint deadNode, NnUint sourceNode);
+
+    // [pp-dynamic-summary] counters, printed once at teardown. All zero for a
+    // static f32/q80 run, which never enters the controller.
+    bool ppDynamicActive() const { return ppDynamicEnabled_; }
+    struct NnPpDynamicStats {
+        unsigned long long f32Sends;
+        unsigned long long q80Sends;
+        unsigned long long f32Recvs;
+        unsigned long long q80Recvs;
+        unsigned long long downSwitches;
+        unsigned long long upSwitches;
+        unsigned long long samples;
+        unsigned long long f32WireBytes;
+        unsigned long long q80WireBytes;
+        double ewmaMbps;
+        double lastSampleMbps;
+        double lastRttUs;
+        unsigned int wireMode;
+    };
+    NnPpDynamicStats getPpDynamicStats() const {
+        NnPpDynamicStats stats{};
+        stats.f32Sends = ppDynamicF32Sends_;
+        stats.q80Sends = ppDynamicQ80Sends_;
+        stats.f32Recvs = ppDynamicF32Recvs_;
+        stats.q80Recvs = ppDynamicQ80Recvs_;
+        stats.downSwitches = ppDynamicDownSwitches_;
+        stats.upSwitches = ppDynamicUpSwitches_;
+        stats.samples = ppDynamicSamples_;
+        stats.f32WireBytes = ppDynamicF32WireBytes_;
+        stats.q80WireBytes = ppDynamicQ80WireBytes_;
+        stats.ewmaMbps = ppBwEwmaMbps_;
+        stats.lastSampleMbps = ppLastSampleMbps_;
+        stats.lastRttUs = ppLastRttUs_;
+        stats.wireMode = ppSendWireMode_;
+        return stats;
+    }
+    void printPpDynamicSummary(const char *role, NnUint nodeIndex) const;
+    // PP activation wire accounting, called by sendPpToNext / recvPpFromPrev
+    // after the hop succeeds. Two relaxed atomics, no clock, no allocation.
+    void notePpSendWire(NnSize nBytes) {
+        ppSendCalls_.fetch_add(1u, std::memory_order_relaxed);
+        ppSendWireBytes_.fetch_add((std::uint64_t)nBytes, std::memory_order_relaxed);
+    }
+    void notePpRecvWire(NnSize nBytes) {
+        ppRecvCalls_.fetch_add(1u, std::memory_order_relaxed);
+        ppRecvWireBytes_.fetch_add((std::uint64_t)nBytes, std::memory_order_relaxed);
+    }
     void setPpDeliveryHaveHook(NnPpDeliveryHaveFn fn, void *context);
     // Lets the app decode a queued frame's position without consuming it, so a
     // stale frame from an earlier token is not mistaken for HAVE.

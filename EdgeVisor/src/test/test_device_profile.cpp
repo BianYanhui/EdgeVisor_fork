@@ -1,5 +1,6 @@
 #include "device_profile.hpp"
 #include "sustained_profile.hpp"
+#include "nn/nn-quants.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -202,6 +203,86 @@ int main() {
     const unsigned residentCap = estimateResidentLayerCap(residentFree, residentShape);
     expect(residentCap < syncCap && residentCap >= 1u,
         "full F32 KV admits fewer resident layers than the sync-byte cap");
+
+    // Mixed-precision KV budgets. The G0/G1/G2/G3 ladder is F32/F32, Q4/F32,
+    // Q4/Q2 and the shadow-only Q4/Q2 case with a shorter context, so each row
+    // is strictly cheaper than the one above it. Both the primary cap and the
+    // shadow cap must move with it: a Q2 shadow is the whole reason a device
+    // can hold more redundant boundary layers than it could at F32.
+    {
+        ModelShape g0 = residentShape; // F32 primary, F32 shadow
+        ModelShape g1 = residentShape; g1.kvFloatType = 4u;   // Q4_KV primary
+        ModelShape g2 = residentShape; g2.kvFloatType = 4u; g2.shadowKvType = 5u; // Q4/Q2
+        ModelShape g3 = g2; g3.shadowKvType = 5u;
+        expect(g0.kvFloatType == 0u && g0.shadowKvType == 0u,
+            "an untouched ModelShape still budgets F32 KV");
+        // 0 is the F_32 tag, so an F32 row must match an explicit-F32 row.
+        const double f32Kv = estimateKvCacheBytesPerLayer(0u, 4096u, 1024u);
+        expect(f32Kv == 2.0 * 4096.0 * 1024.0 * 4.0, "F32 KV is two full-precision caches");
+        // A Q4 K cache is per-slot groups plus a 64B header and a 32-token F32
+        // residual, so it is not simply a quarter of the F32 size.
+        const double q4Kv = estimateKvCacheBytesPerLayer(4u, 4096u, 1024u);
+        const double q2Kv = estimateKvCacheBytesPerLayer(5u, 4096u, 1024u);
+        expect(q4Kv > 0.0 && q4Kv < f32Kv, "a Q4 KV cache is smaller than F32");
+        expect(q2Kv > 0.0 && q2Kv < q4Kv, "a Q2 KV cache is smaller than Q4");
+        // Exact formula check: K = slots * (64 + groups*width*20 + 32*width*4),
+        // V = slots*seqLen*width*20/32.
+        const double groups = (double)((4096u + 31u) / 32u); // integer group count
+        const double expectK = 64.0 + groups * 1024.0 * 20.0 + 32.0 * 1024.0 * 4.0;
+        const double expectV = 4096.0 * 1024.0 * 20.0 / 32.0;
+        const double expectQ4 = expectK + expectV + 32.0 * 1024.0 * 4.0;
+        expect(q4Kv > expectQ4 - 1.0 && q4Kv < expectQ4 + 1.0,
+            "Q4 KV matches the nn-core group layout plus its conversion scratch");
+        expect(estimateKvCacheBytesPerLayer(4u, 0u, 1024u) == 0.0,
+            "a zero context prices no KV");
+
+        // More slots means proportionally more KV, which is what makes a
+        // continuous-batching run cost more than a single-stream one.
+        const double single = estimateKvCacheBytesPerLayer(4u, 1024u, 512u, 1u);
+        const double four = estimateKvCacheBytesPerLayer(4u, 1024u, 512u, 4u);
+        expect(four > 3.5 * single && four < 4.5 * single,
+            "KV scales with the request slot count");
+
+        const unsigned long long free = 12ull << 30;
+        const unsigned capG0 = estimateResidentLayerCap(free, g0);
+        const unsigned capG1 = estimateResidentLayerCap(free, g1);
+        const unsigned capG2 = estimateResidentLayerCap(free, g2);
+        const unsigned capG3 = estimateResidentLayerCap(free, g3);
+        expect(capG0 <= capG1 && capG1 <= capG2,
+            "a cheaper KV precision never lowers the resident layer cap");
+        expect(capG2 > capG0, "Q4 primary KV admits more resident layers than F32");
+        expect(capG1 == capG2,
+            "the primary cap ignores the shadow precision, which no resident layer uses");
+
+        // Shadow cap: extra layers on top of the primary ones, each priced at
+        // the shadow precision.
+        const unsigned primaryLayers = 7u;
+        const unsigned shadowG0 = estimateShadowCapWithPrecision(free, primaryLayers, g0);
+        const unsigned shadowG1 = estimateShadowCapWithPrecision(free, primaryLayers, g1);
+        const unsigned shadowG2 = estimateShadowCapWithPrecision(free, primaryLayers, g2);
+        const unsigned shadowG3 = estimateShadowCapWithPrecision(free, primaryLayers, g3);
+        expect(shadowG0 < shadowG1 && shadowG1 < shadowG2,
+            "each cheaper precision admits more shadow layers");
+        expect(shadowG2 == shadowG3, "an identical precision pair gives an identical cap");
+        expect(shadowG2 <= residentShape.nLayers, "a shadow cap never exceeds the layer count");
+
+        // A device whose free memory only covers its primary layers admits no
+        // shadow layer at all, and the answer is 0 rather than a wrapped
+        // unsigned subtraction of a negative spare.
+        const double primaryPerLayerG2 = estimateLayerWeightBytes(g2)
+            + estimateKvCacheBytesPerLayer(g2.kvFloatType, residentShape.maxSeqLen, kvDimOf(g2));
+        const unsigned long long tight =
+            (unsigned long long)((primaryLayers * primaryPerLayerG2) / memoryBudgetFraction());
+        expect(estimateShadowCapWithPrecision(tight, primaryLayers, g2) == 0u,
+            "a device with no spare memory admits no shadow layer");
+
+        // A stage that gave layers away is charged only for what it still
+        // holds, so a smaller primary count always admits at least as many
+        // shadow layers.
+        const unsigned shadowFewPrimary = estimateShadowCapWithPrecision(free, 2u, g2);
+        expect(shadowFewPrimary >= shadowG2,
+            "giving primary layers away frees room for shadow layers");
+    }
 
     // Four stages of 7 layers with a cap of 13: each device has 6 spare and a
     // single side can take all 6. Equal weights must reproduce the old

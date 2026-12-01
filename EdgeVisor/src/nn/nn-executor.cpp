@@ -167,6 +167,78 @@ static bool isBubbleShadowKvEnabledForExecutor() {
     return parseEnvBoolOr("EDGEVISOR_BUBBLE_SHADOW_KV", false);
 }
 
+// Exact KV op timing is opt-in: EDGEVISOR_KV_OP_TIMING=1. It is read once per
+// executor, and when it is off nothing below samples a clock or touches a
+// device stream, so TPOT/ITL measurements stay exactly as they were.
+static bool kvOpTimingEnvEnabled() {
+    return parseEnvBoolOr("EDGEVISOR_KV_OP_TIMING", false);
+}
+
+// PP activation op timing is its own opt-in switch, EDGEVISOR_PP_OP_TIMING=1.
+// A run that already asked for exact KV timing gets the PP counters for free,
+// so a single flag still explains a whole boundary hop.
+static bool ppOpTimingEnvEnabled() {
+    return parseEnvBoolOr("EDGEVISOR_PP_OP_TIMING", false) || kvOpTimingEnvEnabled();
+}
+
+// True for the two ops the PP timing mode brackets: the sender's quantization
+// (pp_cast_out) and the receiver's dequantization (pp_cast_in).
+static bool isPpCastTimedOp(const NnOpConfig *op) {
+    if (op == nullptr || op->code != OP_CAST) return false;
+    return nameHas(op->name, "pp_cast_out") || nameHas(op->name, "pp_cast_in");
+}
+
+// --pp-float-type dynamic gates one PP cast per token from the wire-mode latch
+// the transport shares through NnExecutorContext::ppDynamic. The builder gives
+// each cast its own one-op segment precisely so this gate can drop exactly one
+// of them:
+//
+//   pp_cast_out      (X_PP at F_Q80) runs only when the wire kind is Q80
+//   pp_cast_out_f32  (X    at F_32)  runs only when the wire kind is F32
+//   pp_cast_in       (X_PP -> X)     runs only when the received packet was Q80,
+//                                    because an F32 packet already landed in X
+//
+// The segments that carry the syncs (pp_send, pp_x_broadcast) have no cast op,
+// so they always run: a token must still be sent, and X must still be
+// broadcast inside the stage, whichever wire kind it happens to use.
+static bool skipDynamicPpCastStep(NnExecutorStep *step, NnExecutorContext *context) {
+    if (context == nullptr || context->ppDynamic == nullptr) return false;
+    if (step == nullptr || step->type != STEP_EXECUTE_OP || step->opConfig == nullptr) return false;
+    if (step->opConfig->code != OP_CAST || step->opConfig->name == nullptr) return false;
+    if (context->ppDynamic->active.load(std::memory_order_relaxed) == 0u) return false;
+
+    const char *name = step->opConfig->name;
+    const bool isCastOutQ80 = std::strcmp(name, "pp_cast_out") == 0;
+    const bool isCastOutF32 = std::strcmp(name, "pp_cast_out_f32") == 0;
+    const bool isCastIn = std::strcmp(name, "pp_cast_in") == 0;
+    if (!isCastOutQ80 && !isCastOutF32 && !isCastIn) return false;
+
+    if (isCastOutQ80) return context->ppDynamic->sendMode.load(std::memory_order_relaxed) == 0u;
+    if (isCastOutF32) return context->ppDynamic->sendMode.load(std::memory_order_relaxed) != 0u;
+    return context->ppDynamic->lastRecvMode.load(std::memory_order_relaxed) == 0u;
+}
+
+// True when this op is one of the KV cache ops the timing mode reports: an
+// OP_SHIFT that writes K/V (role set, or a block_shift_k/v by name) or an
+// attention op, which is where the KV dequantization happens.
+static bool isKvTimedOp(const NnOpConfig *op) {
+    if (op == nullptr) return false;
+    if (op->code == OP_MULTIHEAD_ATT) return true;
+    if (op->code != OP_SHIFT) return false;
+    if (op->config != nullptr) {
+        const NnShiftOpCodeConfig *cfg = (const NnShiftOpCodeConfig *)op->config;
+        if (cfg->kvRole != (NnUint)KV_ROLE_NONE) return true;
+    }
+    return nameHas(op->name, "block_shift_k") || nameHas(op->name, "block_shift_v");
+}
+
+// One clock sample, in microseconds. steady_clock is monotonic, which matters
+// because these numbers are summed over a whole session.
+static inline unsigned long long kvTimingNowUs() {
+    return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 // Runs the shadow KV pass inside the PP root-wait bubble (a pure sync step with
 // no local compute) instead of draining it after forward(). On by default: the
 // bubble is dead time on the root, and the shadow pass only touches its own
@@ -679,8 +751,18 @@ NnExecutorException::NnExecutorException(const std::string message)
 
 NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *devices, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark)
     : netExecution(netExecution), nodeConfig(nodeConfig), segments(nodeConfig->nSegments), steps(), segmentKinds(), segmentRuntimeRoles(), segmentLayerIndex(), segmentHasExecOps(), segmentEnabled(nullptr), threads(nullptr)
-    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), bubbleShadowStepIndices(), shadowFilledThrough_(), segmentSyncProfileKinds()
+    , bubbleShadowMutex(), lastBubbleShadowStats{}, lastSyncProfile{}, bubbleShadowComplete(false), bubbleShadowCursor(0u), bubbleShadowDrainUs(0u), shadowCompletionCounted_(false), bubbleShadowStepIndices(), shadowFilledThrough_(), kvConvertUsTotal_(0ull), kvConvertCount_(0u), segmentSyncProfileKinds()
     , residencyDevice(nullptr)
+    // Read once: everything downstream branches on this flag (or on the null
+    // context.kvOpTiming pointer it publishes), so an ordinary run costs one
+    // getenv in the constructor and nothing per token.
+    , kvOpTimingEnabled_(kvOpTimingEnvEnabled())
+    , ppOpTimingEnabled_(ppOpTimingEnvEnabled())
+    , ppWireFloatType_(F_32)
+    , hasPpHop_(false)
+    , ppDynamicMode_(false)
+    , ppF32Pipe_((NnUint)-1)
+    , ppQ80Pipe_((NnUint)-1)
 {
     if (isBubbleShadowKvEnabledForExecutor() && netExecution->nThreads != 1u)
         throw std::invalid_argument("Shadow KV requires one executor thread");
@@ -730,6 +812,66 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             (activeLayer >= 0) ? activeLayer :
             ((redundantLayer >= 0) ? redundantLayer : shadowKvLayer);
         segmentHasExecOps[s] = (nodeConfig->segments[s].nOps > 0) ? 1u : 0u;
+    }
+
+    // Wire activation precision of this node's PP graph. Taken from the pipe a
+    // SYNC_PP_SEND / SYNC_PP_RECV step names, which is X for an FP32 handoff and
+    // X_PP for Q80. A node with no PP hop never has one, so it stays F_32.
+    ppWireFloatType_ = F_32;
+    hasPpHop_ = false;
+    ppDynamicMode_ = false;
+    for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+        const NnSegmentConfig &seg = nodeConfig->segments[s];
+        if (seg.syncs == nullptr) continue;
+        for (NnUint i = 0; i < seg.nSyncs; ++i) {
+            const NnSyncType type = seg.syncs[i].syncType;
+            if (type != SYNC_PP_SEND && type != SYNC_PP_RECV) continue;
+            hasPpHop_ = true;
+            const NnUint pipeIndex = seg.syncs[i].pipeIndex;
+            if (netConfig != nullptr && pipeIndex < netConfig->nPipes) {
+                ppWireFloatType_ = netConfig->pipes[pipeIndex].size.floatType;
+            }
+            break;
+        }
+    }
+    // --pp-float-type dynamic is recognised from the graph, not from the
+    // environment: the sender's pp_send segment carries the extra
+    // "pp_cast_out_f32" op only when the builder was asked for both casts. That
+    // keeps a static run -- including one bootstrapped from a dynamic root that
+    // was not rebuilt -- from ever taking the dynamic path.
+    //
+    // A worker does not build that graph itself (it deserializes the root's node
+    // config, whose op names are not on the wire), so it is told by the
+    // executor's owner through setPpDynamicMode() instead.
+    for (NnUint s = 0; s < nodeConfig->nSegments && !ppDynamicMode_; ++s) {
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_out_f32")) ppDynamicMode_ = true;
+    }
+
+    // Resolve the two pipes the dynamic hop can use. On a sender they are the
+    // outputs of the two casts; on a receiver they are the recv sync's pipe and
+    // the dequantize target. Both sides of a hop are needed at runtime because
+    // the wire kind is only known per token.
+    ppF32Pipe_ = (NnUint)-1;
+    ppQ80Pipe_ = (NnUint)-1;
+    if (ppDynamicMode_) {
+        for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+            const NnSegmentConfig &seg = nodeConfig->segments[s];
+            if (seg.syncs != nullptr) {
+                for (NnUint i = 0; i < seg.nSyncs; ++i) {
+                    if (seg.syncs[i].syncType == SYNC_PP_RECV) ppQ80Pipe_ = seg.syncs[i].pipeIndex;
+                }
+            }
+            for (NnUint i = 0; seg.ops != nullptr && i < seg.nOps; ++i) {
+                const NnOpConfig &op = seg.ops[i];
+                if (op.name == nullptr || op.output.source != SRC_PIPE) continue;
+                if (std::strcmp(op.name, "pp_cast_out_f32") == 0 ||
+                    std::strcmp(op.name, "pp_cast_in") == 0) {
+                    ppF32Pipe_ = op.output.pointerIndex;
+                } else if (std::strcmp(op.name, "pp_cast_out") == 0) {
+                    ppQ80Pipe_ = op.output.pointerIndex;
+                }
+            }
+        }
     }
 
     segmentEnabled.reset(new std::atomic_uint8_t[nodeConfig->nSegments]);
@@ -832,6 +974,24 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     context.residencyStage = nullptr;
     context.nodeConfig = nodeConfig;
     context.executor = this;
+    // Publish the dynamic-PP decision state only when the graph was built for
+    // it, so the execute path's per-step branch is a single null check.
+    context.ppDynamic = ppDynamicMode_ ? &ppDynamicState_ : nullptr;
+    // Publish the KV timing block only when the run asked for it. Null is the
+    // signal every measurement path checks for, so this single assignment is
+    // what keeps a normal run free of clock reads and device syncs.
+    context.kvOpTiming = kvOpTimingEnabled_ ? &kvOpTiming_ : nullptr;
+    // PP activation timing is published separately even though it books into the
+    // same struct: a run that only wants [pp-perf] must not also switch the KV
+    // counters (and the backend's per-op self-timing) on.
+    context.ppOpTiming = ppOpTimingEnabled_ ? &kvOpTiming_ : nullptr;
+    // A backend that times KV ops itself needs the same block, and only gets
+    // one when timing is on.
+    if (kvOpTimingEnabled_) {
+        for (NnExecutorDevice &d : *devices) {
+            if (d.device) d.device->setKvOpTimingSink(&kvOpTiming_);
+        }
+    }
     context.currentStepIndex.store(0u);
     context.doneThreadCount.store(0u);
     context.isAlive.store(false);
@@ -975,10 +1135,115 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
         std::this_thread::sleep_for(std::chrono::microseconds(delayUs));
     }
 
+    // --pp-float-type dynamic: only the cast that matches this token's wire kind
+    // runs. The receiver's pp_cast_in is skipped for an F32-framed packet, which
+    // costs 0 us, and the segment's SYNC_WITH_ROOT still broadcasts X.
+    if (thread != nullptr && thread->threadIndex == 0u && skipDynamicPpCastStep(step, context)) {
+        return;
+    }
+
     if (step->type == STEP_EXECUTE_OP) {
-        step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+        // Exact KV op timing ([kv-perf]). Off unless EDGEVISOR_KV_OP_TIMING=1,
+        // and even then only KV work is measured. A normal run takes exactly
+        // the old path: no clock sample and no device sync.
+        NnKvOpTiming *kvTiming = (context != nullptr) ? context->kvOpTiming : nullptr;
+        // PP activation timing ([pp-perf]). Same shape, separate switch, and the
+        // same segment device used for the sync bracket.
+        NnKvOpTiming *ppTiming = (context != nullptr) ? context->ppOpTiming : nullptr;
+        NnDevice *timingDevice = (step->segment != nullptr) ? step->segment->getDevice() : nullptr;
+        if (timingDevice == nullptr && context != nullptr) timingDevice = context->residencyDevice;
+        // A backend that runs a whole segment inside one forward() call (CUDA)
+        // times its own KV ops: here only the op-0 step does any work, so
+        // bracketing the executor steps would charge the entire segment to
+        // whichever op happened to come first. That backend also books its own
+        // whole-segment shadow total, so this side stays out of it entirely.
+        const bool backendTimesOps =
+            timingDevice != nullptr && timingDevice->kvOpTimingPerOpInBackend();
+        // PP activation casts have their own account and their own bracket, and
+        // they are not KV ops. They are resolved first so that turning on
+        // EDGEVISOR_KV_OP_TIMING (which also enables the PP counters) does not
+        // silently drop them: a pp_cast_* is never a KV op, so the two branches
+        // below can never both claim the same step.
+        //
+        // `backendTimesOps` deliberately does not gate this. It exists because a
+        // self-timing backend charges a whole *multi-op* segment to op 0; the PP
+        // segments hold exactly one op each (plus a sync), so bracketing the
+        // executor step measures precisely that cast on every backend.
+        const bool ppCastSeg =
+            (context != nullptr && context->nodeConfig != nullptr &&
+             step->segmentIndex < context->nSegments &&
+             context->nodeConfig->segments[step->segmentIndex].nOps == 1u);
+        const bool ppCastOp = ppTiming != nullptr && isThread0 &&
+            ppCastSeg && isPpCastTimedOp(step->opConfig);
+        if (ppCastOp) {
+            // One op wide: quantize on the sender, dequantize on the receiver,
+            // once per token per boundary. `synchronize()` is the general device
+            // fence (not KV-specific), so this works for CPU, CUDA and Vulkan.
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long startUs = kvTimingNowUs();
+            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+            if (timingDevice != nullptr) timingDevice->synchronize();
+            const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
+            if (nameHas(step->opConfig->name, "pp_cast_out")) ppTiming->notePpQuant(elapsedUs);
+            else ppTiming->notePpDequant(elapsedUs);
+        } else if (kvTiming != nullptr && isThread0) {
+            const NnByte role = (context->segmentRuntimeRoles != nullptr &&
+                                 step->segmentIndex < context->nSegments)
+                ? context->segmentRuntimeRoles[step->segmentIndex] : SEG_ROLE_UNGUARDED;
+            const bool shadowSegment = (role == SEG_ROLE_REDUNDANT || role == SEG_ROLE_SHADOW_KV);
+            const bool kvOp = !backendTimesOps && isKvTimedOp(step->opConfig);
+            // With a self-timing backend the segment books its own shadow total
+            // (see NnCudaDeviceSegment::forward), so this side must not add it
+            // again: the whole-segment number comes from exactly one place.
+            const bool measureShadow = shadowSegment && !backendTimesOps;
+            if (measureShadow || kvOp) {
+                if (timingDevice != nullptr) timingDevice->syncForTiming();
+                const unsigned long long startUs = kvTimingNowUs();
+                step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+                if (timingDevice != nullptr) timingDevice->syncForTiming();
+                const unsigned long long elapsedUs = kvTimingNowUs() - startUs;
+                // shadow_compute is the cost of the redundant/shadow work as a
+                // whole; the shift/attention counters overlap it on purpose,
+                // since they say how much of that work was KV rather than
+                // adding to it.
+                if (measureShadow) kvTiming->noteShadowCompute(elapsedUs);
+                if (kvOp) {
+                    if (step->opConfig->code == OP_SHIFT) kvTiming->noteShift(shadowSegment, elapsedUs);
+                    else kvTiming->noteAtt(elapsedUs);
+                }
+            } else {
+                step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+            }
+        } else {
+            step->segment->forward(step->arg0, nThreads, thread->threadIndex, context->batchSize);
+        }
     } else if (step->type == STEP_SYNC_NODES) {
         NnExecutor *executor = context->executor;
+        // --pp-float-type dynamic keeps each PP cast in its own one-op segment
+        // and the syncs in sync-only segments, so the residency path's own
+        // publish (which covers pipes written by the segment it just forwarded)
+        // never hands these to the host. The syncs read them from
+        // execution->pipes[], so publish them here. syncPipeToHost() is a no-op
+        // unless the device really holds newer bytes, and the whole block is
+        // gated on dynamic mode, so a static run is untouched.
+        if (context->ppDynamic != nullptr && context->residencyDevice != nullptr &&
+            context->ppDynamic->active.load(std::memory_order_relaxed) != 0u &&
+            thread != nullptr && thread->threadIndex == 0u && context->nodeConfig != nullptr &&
+            step->segmentIndex < context->nSegments) {
+            const NnSegmentConfig &dynSeg = context->nodeConfig->segments[step->segmentIndex];
+            for (NnUint i = 0; dynSeg.syncs != nullptr && i < dynSeg.nSyncs; ++i) {
+                context->residencyDevice->syncPipeToHost(dynSeg.syncs[i].pipeIndex, context->batchSize);
+                if (dynSeg.syncs[i].syncType != SYNC_PP_SEND || context->executor == nullptr) continue;
+                // pp_send names only X, but the wire kind (latched after the
+                // cast ran) may ship X_PP instead.
+                NnUint f32Pipe = (NnUint)-1;
+                NnUint q80Pipe = (NnUint)-1;
+                if (context->executor->getPpWirePipes(&f32Pipe, &q80Pipe)) {
+                    context->residencyDevice->syncPipeToHost(f32Pipe, context->batchSize);
+                    context->residencyDevice->syncPipeToHost(q80Pipe, context->batchSize);
+                }
+            }
+        }
         // The PP root-wait bubble is a sync-only step where this node has no
         // local compute left to do: everything it needs is on the wire. That is
         // the one place the shadow KV pass can run concurrently with the wait
@@ -1068,6 +1333,20 @@ static void invalidatePipesAfterSync(NnExecutorContext *context, NnUint segmentI
         const NnSyncConfig &sync = seg.syncs[i];
         if (!syncWritesHostPipe(sync.syncType, context->residencyStage)) continue;
         context->residencyDevice->invalidatePipeOnDevice(sync.pipeIndex);
+        // A dynamic PP receive writes whichever pipe the framing header
+        // selected: the Q80 wire pipe (sync.pipeIndex) or the FP32 X pipe that
+        // pp_cast_in dequantizes into. The sync only names the first, so the
+        // device would otherwise keep a stale X resident for a token whose
+        // pp_cast_in was gated off and hand the kernels the previous token's
+        // activation.
+        if (sync.syncType == SYNC_PP_RECV && context->executor != nullptr && context->ppDynamic != nullptr) {
+            NnUint f32Pipe = (NnUint)-1;
+            NnUint q80Pipe = (NnUint)-1;
+            if (context->executor->getPpWirePipes(&f32Pipe, &q80Pipe)) {
+                context->residencyDevice->invalidatePipeOnDevice(f32Pipe);
+                context->residencyDevice->invalidatePipeOnDevice(q80Pipe);
+            }
+        }
     }
 }
 
@@ -1339,6 +1618,15 @@ void NnExecutor::resetBubbleShadowStateForForward() {
     bubbleShadowComplete = bubbleShadowStepIndices.empty();
     bubbleShadowCursor = 0u;
     bubbleShadowDrainUs = 0u;
+    shadowCompletionCounted_ = false;
+    // A forward with shadow steps queued *and shadow KV turned on* is one
+    // attempt at keeping the redundant KV history current. Whether it reaches
+    // the end of the queue is counted separately, and that ratio is the ready
+    // rate [kv-perf] reports. A run that never enabled the feature has no
+    // attempts, which is not the same as "tried and failed".
+    if (!bubbleShadowComplete && kvOpTimingEnabled_ && isBubbleShadowKvEnabledForExecutor()) {
+        kvOpTiming_.shadowAttempted.fetch_add(1ull, std::memory_order_relaxed);
+    }
 }
 
 bool NnExecutor::isRedundantLayerActive(NnUint layerIndex) const {
@@ -1544,6 +1832,12 @@ NnBubbleShadowStats NnExecutor::runBubbleShadowRedundantChunk(NnUint budgetUs, b
             bubbleShadowComplete = true;
             stats.completed = 1u;
             lastBubbleShadowStats.completed = 1u;
+            // Count each finished pass once, even if several chunks race to
+            // close it (root-wait thread plus the post-forward drain).
+            if (kvOpTimingEnabled_ && !shadowCompletionCounted_) {
+                shadowCompletionCounted_ = true;
+                kvOpTiming_.shadowCompleted.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -1611,6 +1905,38 @@ NnExecutorSyncProfile NnExecutor::getLastSyncProfile() const {
     return lastSyncProfile;
 }
 
+void NnExecutor::logKvPerf() const {
+    if (!kvOpTimingEnabled_) return;
+    const unsigned long long attempted = kvOpTiming_.shadowAttempted.load(std::memory_order_relaxed);
+    const unsigned long long completed = kvOpTiming_.shadowCompleted.load(std::memory_order_relaxed);
+    const double readyRate = attempted == 0ull ? 0.0 : (double)completed / (double)attempted;
+    std::printf("[kv-perf] node=%u kv_shift_primary_us=%llu kv_shift_shadow_us=%llu kv_att_us=%llu "
+                "shadow_compute_us=%llu shadow_attempted=%llu shadow_completed=%llu "
+                "shadow_ready_rate=%.4f convert_count=%u convert_us=%llu\n",
+        (unsigned)nodeIndex(),
+        kvOpTiming_.shiftPrimaryUs.load(std::memory_order_relaxed),
+        kvOpTiming_.shiftShadowUs.load(std::memory_order_relaxed),
+        kvOpTiming_.attUs.load(std::memory_order_relaxed),
+        kvOpTiming_.shadowComputeUs.load(std::memory_order_relaxed),
+        attempted,
+        completed,
+        readyRate,
+        (unsigned)kvConvertCount_,
+        kvConvertUsTotal_);
+    std::fflush(stdout);
+}
+
+void NnExecutor::logPpPerf() const {
+    if (!ppOpTimingEnabled_) return;
+    std::printf("[pp-perf] node=%u quant_count=%llu quant_us=%llu dequant_count=%llu dequant_us=%llu\n",
+        (unsigned)nodeIndex(),
+        kvOpTiming_.ppQuantCount.load(std::memory_order_relaxed),
+        kvOpTiming_.ppQuantUs.load(std::memory_order_relaxed),
+        kvOpTiming_.ppDequantCount.load(std::memory_order_relaxed),
+        kvOpTiming_.ppDequantUs.load(std::memory_order_relaxed));
+    std::fflush(stdout);
+}
+
 void NnExecutor::refreshPointers() {
     if (context.isAlive.load()) {
         throw std::runtime_error("Cannot refresh pointers while executor is running");
@@ -1646,6 +1972,23 @@ void NnExecutor::refreshPointers() {
     event.materializedBytes = stats.materializedBytes;
     event.fallbackCount = stats.fallbackCount;
     edgevisorAblationLogEvent(event);
+}
+
+void NnExecutor::refreshTouchedSegmentPointers(const std::vector<NnUint> &segmentIndices) {
+    if (nodeConfig == nullptr) return;
+    // No isAlive guard on purpose: the caller is a KV buffer conversion, and a
+    // real dropout runs it from the failover hook while the forward that
+    // noticed the dead peer is still on the stack. The converted buffers belong
+    // to the layer's redundant/shadow segments only, which are idle at this
+    // point (the gate has not opened before a promotion, and has just closed
+    // after a demotion), so refreshing them cannot race a running op.
+    for (size_t i = 0; i < segmentIndices.size(); ++i) {
+        const NnUint segmentIndex = segmentIndices[i];
+        if (segmentIndex >= nodeConfig->nSegments || segmentIndex >= segments.size()) continue;
+        NnDeviceSegment *segment = segments[segmentIndex].get();
+        if (segment == nullptr) continue;
+        segment->refreshPointers();
+    }
 }
 
 void NnExecutor::setPartitionPlan(const NnUnevenPartitionPlan *plan) {
@@ -1751,9 +2094,28 @@ void NnExecutor::spliceRedundantLayersIntoSend(NnUint beginLayer, NnUint endLaye
             segmentEnabled[step.segmentIndex].load(std::memory_order_relaxed) == 0u) continue;
         step.segment->forward(step.arg0, 1u, 0u, batchSize);
     }
+    // Refresh the wire-format activation the failed send left behind. Static
+    // f32/q80 graphs have exactly one pp_cast_out, so this is the same single
+    // statement it always was. A dynamic graph has both casts, each in its own
+    // one-op segment, and only the one matching the current wire kind may run:
+    // the packet the retry sends is the one the framing header will describe.
+    const bool dynamic = (context.ppDynamic != nullptr &&
+                          context.ppDynamic->active.load(std::memory_order_relaxed) != 0u);
+    const NnUint sendMode = dynamic
+        ? context.ppDynamic->sendMode.load(std::memory_order_relaxed) : 0u;
     for (const NnExecutorStep &step : steps) {
         if (step.type != STEP_EXECUTE_OP || step.segment == nullptr || step.opConfig == nullptr) continue;
-        if (step.opConfig->name == nullptr || std::strcmp(step.opConfig->name, "pp_cast_out") != 0) continue;
+        if (step.opConfig->name == nullptr) continue;
+        const bool isCastQ80 = std::strcmp(step.opConfig->name, "pp_cast_out") == 0;
+        const bool isCastF32 = std::strcmp(step.opConfig->name, "pp_cast_out_f32") == 0;
+        if (!isCastQ80 && !isCastF32) continue;
+        if (dynamic) {
+            // Run only the cast the current wire kind needs.
+            if (isCastQ80 && sendMode == 0u) continue;
+            if (isCastF32 && sendMode != 0u) continue;
+        } else if (isCastF32) {
+            continue;
+        }
         step.segment->forward(step.arg0, 1u, 0u, batchSize);
     }
 }
@@ -1813,18 +2175,49 @@ bool NnExecutor::isSegmentEnabled(NnUint segmentIndex) const {
 void NnExecutor::setPpSyncEnabled(bool enabled) {
     if (segmentEnabled == nullptr || nodeConfig == nullptr) return;
     NnUint matched = 0u;
+    NnUint castInMatched = 0u;
+    NnUint castOutF32Matched = 0u;
+    NnUint broadcastMatched = 0u;
     for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
         if (s >= segmentSyncProfileKinds.size()) continue;
         const NnByte kind = segmentSyncProfileKinds[s];
         if (kind == SEG_SYNC_PP_SEND || kind == SEG_SYNC_PP_RECV) {
             segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
             matched += 1u;
+            continue;
+        }
+        // The Q80 receiver's dequantize segment is a separate segment that has
+        // to follow the receive it belongs to: bypassing the hop means its
+        // pp_cast_in must go quiet too, otherwise it would read a stale
+        // X_PP (or an uninitialized one) with the sync disabled. The plain
+        // F_32 graph has no such segment, so its behaviour is unchanged.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_in")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            castInMatched += 1u;
+        }
+        // A dynamic sender holds both casts, each in its own one-op segment.
+        // Bypassing the hop must silence the F32 one too; the executor already
+        // gates the Q80 one per token.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_cast_out_f32")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            castOutF32Matched += 1u;
+        }
+        // A dynamic receiver broadcasts X in its own segment right after the
+        // (gated) cast. With the hop bypassed nothing has received a new
+        // activation, so that broadcast must not run either.
+        if (segmentHasOpName(&nodeConfig->segments[s], "pp_x_broadcast")) {
+            segmentEnabled[s].store(enabled ? 1u : 0u, std::memory_order_relaxed);
+            broadcastMatched += 1u;
         }
     }
-    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u\n",
+    std::printf("🛂 [stage-bypass] node=%u ppSyncEnabled=%u matchedSegs=%u ppCastInSegs=%u "
+                "ppCastOutF32Segs=%u ppXBroadcastSegs=%u\n",
         (unsigned)(nodeConfig ? nodeConfig->nodeIndex : 0u),
         enabled ? 1u : 0u,
-        (unsigned)matched);
+        (unsigned)matched,
+        (unsigned)castInMatched,
+        (unsigned)castOutF32Matched,
+        (unsigned)broadcastMatched);
     std::fflush(stdout);
 }
 
@@ -1865,28 +2258,85 @@ bool NnExecutor::exportLayerKvRow(
             if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
             const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
             if (cfg == nullptr) continue;
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
             auto readOne = [&](NnUint bufIdx, std::vector<float> &dstRow, std::unordered_set<NnUint> &seen) {
                 if (seen.find(bufIdx) != seen.end()) return;
                 if (bufIdx >= cpuSeg->device->getBufferCount()) return;
 
                 const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-                if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-                if (position >= bSize.y) return;
+                const NnFloatType bType = bSize.floatType;
+                const bool quantCache = isKvQuantFloatType(bType);
+                if (!quantCache && bType != F_32) return;
+                if (bSize.x == 0u || bSize.y == 0u) return;
+                if (position >= cfg->seqLen) return;
 
                 const NnUint srcStart = partial ? rangeStart : cfg->kvStart;
                 const NnUint dstStart = partial ? 0u : cfg->kvStart;
                 const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
                 if (srcStart >= bSize.x || dstStart >= dstRow.size() || needLen == 0u) return;
 
-                const NnUint srcAvail = bSize.x - srcStart;
+                // Quantized K caches are per-slot byte layouts; bound channel
+                // reads by the KV row width instead of the raw buffer extent.
+                const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+                const NnUint srcAvail = (quantCache && isKCache)
+                    ? (kvWidth - srcStart)
+                    : (NnUint)bSize.x - srcStart;
                 const NnUint dstAvail = (NnUint)dstRow.size() - dstStart;
                 const NnUint readLen = std::min(needLen, std::min(srcAvail, dstAvail));
                 if (readLen == 0u) return;
 
-                const float *buf = (const float *)cpuSeg->device->buffers[bufIdx];
-                const float *src = buf + (NnSize)position * (NnSize)bSize.x + (NnSize)srcStart;
-                std::memcpy(dstRow.data() + dstStart, src, (size_t)readLen * sizeof(float));
+                NnByte *buf = cpuSeg->device->buffers[bufIdx];
+                float *dstPtr = dstRow.data() + dstStart;
+                bool readOk = false;
+                if (bType == F_32) {
+                    const float *src = (const float *)buf + (NnSize)position * (NnSize)bSize.x + (NnSize)srcStart;
+                    std::memcpy(dstPtr, src, (size_t)readLen * sizeof(float));
+                    readOk = true;
+                } else if (isKCache) {
+                    // K: per-slot [meta][sealed groups][FP32 residual], slot 0.
+                    const NnSize perSlotBytes = (NnSize)bSize.x;
+                    const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidth);
+                    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+                    if (perSlotBytes > (NnSize)kvCacheKMetaBytes() + residualBytes) {
+                        const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                        const NnByte *slotBase = buf;
+                        std::uint32_t sealedThrough;
+                        std::memcpy(&sealedThrough, slotBase, sizeof(sealedThrough));
+                        const NnByte *groupsBase = slotBase + kvCacheKMetaBytes();
+                        const float *residual = (const float *)(groupsBase + (NnSize)nGroups * groupBytes);
+                        assert((srcStart % KV_QUANT_GROUP_SIZE) == 0u);
+                        assert((readLen % KV_QUANT_GROUP_SIZE) == 0u);
+                        if ((NnUint)position < sealedThrough) {
+                            dequantizeKRowFromGroup(
+                                bType,
+                                groupsBase + (NnSize)((NnUint)position / KV_QUANT_GROUP_SIZE) * groupBytes,
+                                kvWidth,
+                                srcStart,
+                                readLen,
+                                (NnUint)position % KV_QUANT_GROUP_SIZE,
+                                dstPtr);
+                        } else {
+                            std::memcpy(dstPtr,
+                                residual + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + (NnSize)srcStart,
+                                (size_t)readLen * sizeof(float));
+                        }
+                        readOk = true;
+                    }
+                } else {
+                    // V: one quantized block row per token, slot 0 rows.
+                    const NnSize rowBytes = getBytes(bType, kvWidth);
+                    const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                    const NnByte *rowPtr = buf + (NnSize)position * rowBytes + (NnSize)(srcStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+                    assert((srcStart % KV_QUANT_GROUP_SIZE) == 0u);
+                    assert((readLen % KV_QUANT_GROUP_SIZE) == 0u);
+                    if (bType == F_Q4_KV)
+                        dequantizeQ4KvVToF32((const NnBlockQ4Kv *)rowPtr, dstPtr, readLen, 1u, 0u);
+                    else
+                        dequantizeQ2KvVToF32((const NnBlockQ2Kv *)rowPtr, dstPtr, readLen, 1u, 0u);
+                    readOk = true;
+                }
+                if (!readOk) return;
                 seen.insert(bufIdx);
                 readAny = true;
                 if (migrationVerboseLogEnabled()) {
@@ -1954,14 +2404,18 @@ bool NnExecutor::applyTransferredKvRow(
 
             const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
             if (cfg == nullptr) continue;
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
 
             auto writeOne = [&](NnUint bufIdx, const std::vector<float> &srcRow, std::unordered_set<NnUint> &written, const char *tag) {
                 if (written.find(bufIdx) != written.end()) return;
                 if (bufIdx >= cpuSeg->device->getBufferCount()) return;
 
                 const NnSize3D &bSize = nodeConfig->buffers[bufIdx].size;
-                if (bSize.floatType != F_32 || bSize.x == 0u || bSize.y == 0u) return;
-                if (position >= bSize.y) return;
+                const NnFloatType bType = bSize.floatType;
+                const bool quantCache = isKvQuantFloatType(bType);
+                if (!quantCache && bType != F_32) return;
+                if (bSize.x == 0u || bSize.y == 0u) return;
+                if (position >= cfg->seqLen) return;
 
                 const bool partial = rangeLen != 0u;
                 const NnUint dstStart = partial ? rangeStart : cfg->kvStart;
@@ -1969,14 +2423,73 @@ bool NnExecutor::applyTransferredKvRow(
                 const NnUint needLen = partial ? rangeLen : cfg->kvDim0;
                 if (srcStart >= srcRow.size() || dstStart >= bSize.x || needLen == 0u) return;
 
+                // Quantized K caches are per-slot byte layouts; bound channel
+                // writes by the KV row width instead of the raw buffer extent.
+                const bool isKCache = (bufIdx == cfg->keyCacheBufferIndex);
+                const NnUint dstAvail = (quantCache && isKCache)
+                    ? (kvWidth - dstStart)
+                    : (NnUint)bSize.x - dstStart;
                 const NnUint srcAvail = (NnUint)srcRow.size() - srcStart;
-                const NnUint dstAvail = bSize.x - dstStart;
                 const NnUint writeLen = std::min(needLen, std::min(srcAvail, dstAvail));
                 if (writeLen == 0u) return;
 
-                float *buf = (float *)cpuSeg->device->buffers[bufIdx];
-                float *dst = buf + (NnSize)position * (NnSize)bSize.x + (NnSize)dstStart;
-                std::memcpy(dst, srcRow.data() + srcStart, (size_t)writeLen * sizeof(float));
+                NnByte *buf = cpuSeg->device->buffers[bufIdx];
+                bool writeOk = false;
+                if (bType == F_32) {
+                    float *dst = (float *)buf + (NnSize)position * (NnSize)bSize.x + (NnSize)dstStart;
+                    std::memcpy(dst, srcRow.data() + srcStart, (size_t)writeLen * sizeof(float));
+                    writeOk = true;
+                } else if (isKCache) {
+                    // K: write into the FP32 residual window; unseal the owning
+                    // group first on rollback, re-seal when the row completes
+                    // the group. Slot 0.
+                    const NnSize perSlotBytes = (NnSize)bSize.x;
+                    const NnSize groupBytes = kvCacheKGroupBytes(bType, kvWidth);
+                    const NnSize residualBytes = kvCacheKResidualBytes(kvWidth);
+                    if (perSlotBytes > (NnSize)kvCacheKMetaBytes() + residualBytes) {
+                        const NnUint nGroups = (NnUint)((perSlotBytes - (NnSize)kvCacheKMetaBytes() - residualBytes) / groupBytes);
+                        NnByte *slotBase = buf;
+                        std::uint32_t sealedThrough;
+                        std::memcpy(&sealedThrough, slotBase, sizeof(sealedThrough));
+                        NnByte *groupsBase = slotBase + kvCacheKMetaBytes();
+                        float *residual = (float *)(groupsBase + (NnSize)nGroups * groupBytes);
+                        const NnUint g = (NnUint)position / KV_QUANT_GROUP_SIZE;
+                        assert((dstStart % KV_QUANT_GROUP_SIZE) == 0u);
+                        assert((writeLen % KV_QUANT_GROUP_SIZE) == 0u);
+                        if ((NnUint)position < sealedThrough) {
+                            unsealKGroupKvToF32(bType, groupsBase + (NnSize)g * groupBytes, kvWidth, dstStart, writeLen, residual, kvWidth);
+                            sealedThrough = (std::uint32_t)(g * KV_QUANT_GROUP_SIZE);
+                            std::memcpy(slotBase, &sealedThrough, sizeof(sealedThrough));
+                        }
+                        std::memcpy(residual + (NnSize)((NnUint)position % KV_QUANT_GROUP_SIZE) * (NnSize)kvWidth + (NnSize)dstStart,
+                            srcRow.data() + srcStart,
+                            (size_t)writeLen * sizeof(float));
+                        if ((position % KV_QUANT_GROUP_SIZE) == (KV_QUANT_GROUP_SIZE - 1u)) {
+                            assert(g < nGroups);
+                            NnByte *groupPtr = groupsBase + (NnSize)g * groupBytes;
+                            if (bType == F_Q4_KV)
+                                sealKGroupF32ToQ4Kv(residual, kvWidth, groupPtr, kvWidth, dstStart, writeLen);
+                            else
+                                sealKGroupF32ToQ2Kv(residual, kvWidth, groupPtr, kvWidth, dstStart, writeLen);
+                            sealedThrough = (std::uint32_t)((g + 1u) * KV_QUANT_GROUP_SIZE);
+                            std::memcpy(slotBase, &sealedThrough, sizeof(sealedThrough));
+                        }
+                        writeOk = true;
+                    }
+                } else {
+                    // V: quantize the row into 32-channel blocks, slot 0 rows.
+                    const NnSize rowBytes = getBytes(bType, kvWidth);
+                    const NnSize blockBytes = (bType == F_Q4_KV) ? sizeof(NnBlockQ4Kv) : sizeof(NnBlockQ2Kv);
+                    NnByte *rowPtr = buf + (NnSize)position * rowBytes + (NnSize)(dstStart / KV_QUANT_GROUP_SIZE) * blockBytes;
+                    assert((dstStart % KV_QUANT_GROUP_SIZE) == 0u);
+                    assert((writeLen % KV_QUANT_GROUP_SIZE) == 0u);
+                    if (bType == F_Q4_KV)
+                        quantizeF32ToQ4KvV(srcRow.data() + srcStart, (NnBlockQ4Kv *)rowPtr, writeLen, 1u, 0u);
+                    else
+                        quantizeF32ToQ2KvV(srcRow.data() + srcStart, (NnBlockQ2Kv *)rowPtr, writeLen, 1u, 0u);
+                    writeOk = true;
+                }
+                if (!writeOk) return;
                 written.insert(bufIdx);
                 wroteAny = true;
                 if (migrationVerboseLogEnabled()) {
@@ -2009,6 +2522,234 @@ bool NnExecutor::applyTransferredKvRow(
         std::fflush(stdout);
     }
     return wroteAny;
+}
+
+// Shared worker for promoteShadowKvLayer / demotePrimaryKvToShadow: walks every
+// segment that owns an OP_MULTIHEAD_ATT for `layerIndex`, derives the new K/V
+// buffer geometries for `targetKvType` and asks the owning device to convert
+// the buffer pair in place.
+//
+// Only the segments it reports back through `outTouchedSegments` need a pointer
+// refresh, and the caller must refresh exactly those. Converting a whole
+// executor used to mean NnExecutor::refreshPointers(), which refuses to run
+// while the executor is alive. That is precisely the situation a real dropout
+// creates: the failover hook fires from inside a forward (enableArmedSlice,
+// before the activated redundant segment has run at all), so the global
+// refresh threw "Cannot refresh pointers while executor is running" and took
+// the pipeline down with the takeover. The converted buffers only belong to
+// the layer's own redundant/shadow segments, which are silent on both paths --
+// before promotion the gate has not opened yet, after demotion it has just
+// closed -- so refreshing just those segments is both sufficient and free of
+// concurrent access.
+//
+// onlyRedundant restricts the walk to buffers named "red_*". Takeover
+// promotion and rollback demotion must never touch the main "k"/"v" chain: a
+// stage that owns a layer has both a primary and a redundant cache for it, and
+// both segments carry an OP_MULTIHEAD_ATT with the same layer index. Without
+// the name filter a promotion would silently rewrite the primary cache of the
+// layer the stage is still running.
+static bool convertExecutorKvBuffers(
+    NnNodeConfig *nodeConfig,
+    std::vector<std::unique_ptr<NnDeviceSegment>> &segments,
+    NnUint layerIndex,
+    NnFloatType targetKvType,
+    NnUint filledThrough,
+    NnUint *outConvertUs,
+    bool onlyRedundant = false,
+    std::vector<NnUint> *outTouchedSegments = nullptr) {
+    if (outConvertUs != nullptr) *outConvertUs = 0u;
+    if (outTouchedSegments != nullptr) outTouchedSegments->clear();
+    if (nodeConfig == nullptr || segments.empty()) return false;
+
+    bool convertedAny = false;
+    unsigned long long convertUsTotal = 0ull;
+    // Collect the segments whose op configs this conversion rewrote. The caller
+    // refreshes exactly these, which is what keeps a live takeover working.
+    auto markTouched = [&](NnUint segmentIndex) {
+        if (outTouchedSegments == nullptr) return;
+        for (size_t i = 0; i < outTouchedSegments->size(); ++i)
+            if ((*outTouchedSegments)[i] == segmentIndex) return;
+        outTouchedSegments->push_back(segmentIndex);
+    };
+
+    for (NnUint s = 0; s < nodeConfig->nSegments; ++s) {
+        if (s >= segments.size()) continue;
+        NnDeviceSegment *baseSeg = segments[s].get();
+        if (baseSeg == nullptr) continue;
+        // Backend-neutral dispatch: any device-backed segment (CPU today, CUDA
+        // / Vulkan later) exposes its device through getDevice(), so the
+        // conversion below works for every backend that implements
+        // NnDevice::convertKvBufferPair.
+        NnDevice *segDevice = baseSeg->getDevice();
+        if (segDevice == nullptr) continue;
+
+        NnSegmentConfig *seg = &nodeConfig->segments[s];
+        for (NnUint i = 0; i < seg->nOps; ++i) {
+            const NnOpConfig &op = seg->ops[i];
+            if (op.code != OP_MULTIHEAD_ATT || op.index != layerIndex) continue;
+            const auto *cfg = (const NnMultiHeadAttOpConfig *)op.config;
+            if (cfg == nullptr) continue;
+
+            const NnUint kBuf = cfg->keyCacheBufferIndex;
+            const NnUint vBuf = cfg->valueCacheBufferIndex;
+            if (kBuf >= nodeConfig->nBuffers || vBuf >= nodeConfig->nBuffers) continue;
+            if (onlyRedundant) {
+                const char *kName = nodeConfig->buffers[kBuf].name;
+                const char *vName = nodeConfig->buffers[vBuf].name;
+                if (kName == nullptr || vName == nullptr) continue;
+                if (std::strncmp(kName, "red_", 4) != 0 || std::strncmp(vName, "red_", 4) != 0) continue;
+            }
+            const NnSize3D &kOld = nodeConfig->buffers[kBuf].size;
+            const NnSize3D &vOld = nodeConfig->buffers[vBuf].size;
+            const NnFloatType srcKvType = kOld.floatType; // copy: conversion mutates the config
+            if (srcKvType == targetKvType) continue; // already at target precision
+
+            const NnUint kvWidth = (cfg->kvStride != 0u) ? cfg->kvStride : cfg->kvDim0;
+            // The V cache stores seqLen * kvSlotCount token rows for both F32
+            // and quantized layouts, so derive the slot count from the V
+            // geometry and the op's seqLen (the K cache y means rows for F32
+            // but slots for quantized caches).
+            const NnUint kvSlotCount = (cfg->seqLen != 0u && ((NnSize)vOld.y % (NnSize)cfg->seqLen) == 0u)
+                ? (NnUint)((NnSize)vOld.y / (NnSize)cfg->seqLen)
+                : 1u;
+            const NnUint seqLen = cfg->seqLen;
+            if (seqLen == 0u || kvWidth == 0u) continue;
+            NnSize3D newKSize;
+            NnSize3D newVSize;
+            if (targetKvType == F_32) {
+                newKSize = size2D(F_32, seqLen * kvSlotCount, kvWidth);
+                newVSize = size2D(F_32, seqLen * kvSlotCount, kvWidth);
+            } else if (isKvQuantFloatType(targetKvType)) {
+                newKSize = sizeKvCacheK(targetKvType, kvSlotCount, seqLen, kvWidth);
+                newVSize = sizeKvCacheV(targetKvType, kvSlotCount, seqLen, kvWidth);
+            } else {
+                continue;
+            }
+
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = segDevice->convertKvBufferPair(kBuf, vBuf, newKSize, newVSize, kvWidth, kvSlotCount, filledThrough);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (!ok) continue;
+            convertUsTotal += (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            convertedAny = true;
+            // This segment's own bindings point at the replaced buffers.
+            markTouched(s);
+
+            // The KV shift ops still carry the per-slot stride of the previous
+            // precision. A quantized K cache encodes its slot extent in bytes,
+            // while a quantized V cache counts token rows and F_32 caches keep
+            // the plain element stride, so the value has to be re-derived from
+            // the new geometry. Backend refreshPointers() only re-derives the
+            // quantized K case, so F_32 has to be set here.
+            //
+            // Both the shadow segment and the takeover segment write into this
+            // same buffer pair (they share red_k/red_v), so every segment on
+            // the node is rescanned, not just the one that owned the attention
+            // op that triggered the conversion. Each segment that binds either
+            // buffer is recorded, because its pointers now point at memory the
+            // conversion replaced.
+            const bool quantTarget = isKvQuantFloatType(targetKvType);
+            for (NnUint ts = 0; ts < nodeConfig->nSegments; ++ts) {
+                NnSegmentConfig *shiftSeg = &nodeConfig->segments[ts];
+                for (NnUint j = 0; j < shiftSeg->nOps; ++j) {
+                    const NnOpConfig &shiftOp = shiftSeg->ops[j];
+                    const bool bindsPair =
+                        (shiftOp.input.source == SRC_BUFFER &&
+                            (shiftOp.input.pointerIndex == kBuf || shiftOp.input.pointerIndex == vBuf)) ||
+                        (shiftOp.output.source == SRC_BUFFER &&
+                            (shiftOp.output.pointerIndex == kBuf || shiftOp.output.pointerIndex == vBuf));
+                    // An attention op reaches the pair through its config, not
+                    // through a pointer config, so it needs the same treatment:
+                    // the takeover segment reads red_k/red_v this way and would
+                    // otherwise keep a binding to the replaced buffers.
+                    bool attUsesPair = false;
+                    if (shiftOp.code == OP_MULTIHEAD_ATT && shiftOp.config != nullptr) {
+                        const auto *attCfg = (const NnMultiHeadAttOpConfig *)shiftOp.config;
+                        attUsesPair = attCfg->keyCacheBufferIndex == kBuf || attCfg->valueCacheBufferIndex == vBuf;
+                    }
+                    if (bindsPair || attUsesPair) markTouched(ts);
+                    if (shiftOp.code != OP_SHIFT || shiftOp.config == nullptr) continue;
+                    if (shiftOp.output.source != SRC_BUFFER) continue;
+                    if (shiftOp.output.pointerIndex != kBuf && shiftOp.output.pointerIndex != vBuf) continue;
+                    auto *shiftCfg = (NnShiftOpCodeConfig *)shiftOp.config;
+                    // An F32 single-slot cache keeps stride 0, which is the
+                    // legacy "no slot dimension" encoding; do not disturb it.
+                    if (shiftCfg->kvSlotStride == 0u && kvSlotCount <= 1u) continue;
+                    const bool pointsToK = shiftOp.output.pointerIndex == kBuf;
+                    const bool pointsToV = shiftOp.output.pointerIndex == vBuf;
+                    const bool isK = pointsToK || (!pointsToV && shiftCfg->kvRole == (NnUint)KV_ROLE_K);
+                    const bool isV = pointsToV || (!pointsToK && shiftCfg->kvRole == (NnUint)KV_ROLE_V);
+                    if (isK)
+                        shiftCfg->kvSlotStride = quantTarget ? (NnUint)newKSize.x : (seqLen * kvWidth);
+                    else if (isV)
+                        shiftCfg->kvSlotStride = quantTarget ? seqLen : (seqLen * kvWidth);
+                }
+            }
+
+            std::printf("🔀 [kv-convert] node=%u seg=%u layer=%u %s -> %s kvWidth=%u slots=%u filled=%u us=%llu\n",
+                (unsigned)nodeConfig->nodeIndex,
+                (unsigned)s,
+                (unsigned)layerIndex,
+                floatTypeToString(srcKvType),
+                floatTypeToString(targetKvType),
+                (unsigned)kvWidth,
+                (unsigned)kvSlotCount,
+                (unsigned)filledThrough,
+                (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+            std::fflush(stdout);
+        }
+    }
+
+    if (outConvertUs != nullptr) *outConvertUs = (NnUint)convertUsTotal;
+    return convertedAny;
+}
+
+bool NnExecutor::promoteShadowKvLayer(NnUint layerIndex, NnFloatType targetKvType, NnUint filledThrough, NnUint *outConvertUs) {
+    // A caller that does not know the fill cursor must not hand the conversion
+    // a zero window: that would promote the K/V layout but leave every token
+    // behind. Fall back to the shadow bookkeeping, then to the execution cursor.
+    if (filledThrough == 0u && netExecution != nullptr) {
+        if ((size_t)layerIndex < shadowFilledThrough_.size())
+            filledThrough = shadowFilledThrough_[(size_t)layerIndex];
+        const NnUint cursor = netExecution->position + std::max<NnUint>(netExecution->batchSize, 1u);
+        if (cursor > filledThrough) filledThrough = cursor;
+    }
+    NnUint convertUs = 0u;
+    std::vector<NnUint> touched;
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, targetKvType, filledThrough, &convertUs, true, &touched);
+    if (any) {
+        refreshTouchedSegmentPointers(touched);
+        kvConvertUsTotal_ += (unsigned long long)convertUs;
+        kvConvertCount_ += 1u;
+    }
+    if (outConvertUs != nullptr) *outConvertUs = convertUs;
+    return any;
+}
+
+bool NnExecutor::demotePrimaryKvToShadow(NnUint layerIndex, NnFloatType shadowKvType) {
+    if (nodeConfig == nullptr) return false;
+    // The primary cache does not track its own fill cursor; prefer the shadow
+    // fill bookkeeping for this layer and fall back to the execution cursor.
+    NnUint filledThrough = 0u;
+    if ((size_t)layerIndex < shadowFilledThrough_.size())
+        filledThrough = shadowFilledThrough_[(size_t)layerIndex];
+    if (netExecution != nullptr) {
+        const NnUint cursor = netExecution->position + netExecution->batchSize;
+        if (cursor > filledThrough)
+            filledThrough = cursor;
+    }
+    NnUint convertUs = 0u;
+    // onlyRedundant: a layer this stage still owns has a primary "k"/"v" pair
+    // that must keep running at the primary precision. Only the "red_*" spare
+    // is rolled back, so the same call is safe on every rollback / rejoin path.
+    std::vector<NnUint> touched;
+    const bool any = convertExecutorKvBuffers(nodeConfig, segments, layerIndex, shadowKvType, filledThrough, &convertUs, true, &touched);
+    if (any) {
+        refreshTouchedSegmentPointers(touched);
+        kvConvertUsTotal_ += (unsigned long long)convertUs;
+        kvConvertCount_ += 1u;
+    }
+    return any;
 }
 
 NnUint NnExecutor::getTotalTime(NnExecutorStepType type) {
